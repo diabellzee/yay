@@ -274,7 +274,7 @@ public:
         Logger::info("yay_net: started (profile=" + cfg_.profile + ", auto=" +
                      (cfg_.auto_mode ? "on" : "off") + ")");
 
-        reconfigure(true);
+        reconfigure();
 
         auto net_due = Clock::time_point::max();
         auto net_first = Clock::now();
@@ -343,9 +343,8 @@ public:
     }
 
 private:
-    // (Re)apply the whole config. `force` re-applies even if the profile name
-    // is unchanged (new toggles/lists/algo).
-    void reconfigure(bool first)
+    // (Re)apply the whole config: new toggles / lists / algo / profile.
+    void reconfigure()
     {
         state_.committed_pkg.clear();
         pending_.clear();
@@ -371,7 +370,6 @@ private:
             engine_.apply(cfg_, cfg_.profile);
             publish();
         }
-        static_cast<void>(first);
     }
 
     void handle_reload()
@@ -382,7 +380,7 @@ private:
             case CfgState::Ok:
                 cfg_ = std::move(fresh);
                 Logger::info("yay_net: config reloaded");
-                reconfigure(false);
+                reconfigure();
                 break;
             case CfgState::Disabled:
                 Logger::info("yay_net: disabled in net_config.json — restoring device values, exiting");
@@ -471,7 +469,7 @@ private:
 
     void publish()
     {
-        Json j = engine_.status(cfg_);
+        Json j = engine_.status();
         j["pid"] = static_cast<long>(::getpid());
         j["base"] = cfg_.profile;
         j["auto"] = cfg_.auto_mode;
@@ -629,7 +627,7 @@ int cmd_status()
     KnobStore knobs("", kSnapshot, read_boot_id());
     Stash stash(kStashPath);
     NetEngine engine(knobs, stash, "");
-    Json j = engine.status(cfg);
+    Json j = engine.status();
 
     const pid_t pid = daemon_util::lock_holder(kLockPath);
     j["running"] = pid > 0;

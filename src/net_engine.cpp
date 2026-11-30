@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
+#include <cstdlib>
 #include <fstream>
 #include <set>
 #include <sstream>
@@ -384,7 +385,7 @@ void NetEngine::set_data_saver(bool on)
     }
 }
 
-void NetEngine::apply_toggles(const NetConfig& cfg, std::string_view)
+void NetEngine::apply_toggles(const NetConfig& cfg)
 {
     const NetToggles& t = cfg.toggles;
     set_ipv6(t.ipv6_off);
@@ -440,7 +441,7 @@ void NetEngine::apply(const NetConfig& cfg, std::string_view profile)
 {
     apply_profile(cfg, profile);
     apply_tcp(cfg, profile);
-    apply_toggles(cfg, profile);
+    apply_toggles(cfg);
     apply_rules(cfg);
 }
 
@@ -468,7 +469,7 @@ void NetEngine::restore_all()
     profile_.clear();
 }
 
-Json NetEngine::status(const NetConfig& cfg) const
+Json NetEngine::status() const
 {
     Json j;
     j["profile"] = profile_;
@@ -490,6 +491,5 @@ Json NetEngine::status(const NetConfig& cfg) const
     }
     j["toggles_unsupported"] = Json::array();
     if (iw_missing_) j["toggles_unsupported"].push_back("wifi_ps_off");
-    static_cast<void>(cfg);
     return j;
 }

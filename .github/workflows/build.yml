@@ -26,10 +26,13 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
+
+      - name: Include hygiene (bionic is stricter than glibc)
+        run: python3 scripts/check_includes.py
 
       - name: Set up Android SDK + NDK ${{ inputs.ndk_version }}
-        uses: android-actions/setup-android@v3
+        uses: android-actions/setup-android@v4
         with:
           packages: "platform-tools ndk;${{ inputs.ndk_version }}"
 
@@ -150,9 +153,9 @@ jobs:
           true
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
-          # upload-artifact v4 zips the directory automatically — uploading
+          # upload-artifact (v4+) zips the directory automatically — uploading
           # a pre-made .zip would produce a .zip inside a .zip on download.
           # The artifact name becomes the downloaded filename + .zip.
           name: yay-${{ steps.ver.outputs.version }}-${{ inputs.build_type }}

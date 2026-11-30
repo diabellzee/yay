@@ -105,11 +105,14 @@ KnobResult KnobStore::set(std::string_view path, std::string_view value, std::st
     return KnobResult::Applied;
 }
 
-std::size_t KnobStore::restore(std::string_view owner)
+// Put back every snapshotted knob for which `want(owner)` holds. A knob that
+// cannot be written back keeps its snapshot, so a later attempt can retry.
+template <class Pred>
+std::size_t KnobStore::restore_where(Pred want)
 {
     std::size_t restored = 0;
     for (auto it = orig_.begin(); it != orig_.end();) {
-        if (it->second.owner != owner) {
+        if (!want(it->second.owner)) {
             ++it;
             continue;
         }
@@ -119,26 +122,20 @@ std::size_t KnobStore::restore(std::string_view owner)
             it = orig_.erase(it);
             dirty_ = true;
         } else {
-            ++it; // could not write it back — keep the snapshot, try again later
+            ++it;
         }
     }
     return restored;
 }
 
+std::size_t KnobStore::restore(std::string_view owner)
+{
+    return restore_where([&](const std::string& o) { return o == owner; });
+}
+
 std::size_t KnobStore::restore_all()
 {
-    std::size_t restored = 0;
-    for (auto it = orig_.begin(); it != orig_.end();) {
-        const auto now = read(it->first);
-        if (!now || *now == it->second.value || write_raw(full(it->first), it->second.value)) {
-            ++restored;
-            it = orig_.erase(it);
-            dirty_ = true;
-        } else {
-            ++it;
-        }
-    }
-    return restored;
+    return restore_where([](const std::string&) { return true; });
 }
 
 std::size_t KnobStore::changed_count(std::string_view owner) const noexcept

@@ -53,6 +53,8 @@ private:
 
     [[nodiscard]] std::string full(std::string_view path) const;
     [[nodiscard]] bool write_raw(const std::string& full_path, std::string_view value) const;
+    template <class Pred>
+    std::size_t restore_where(Pred want);
     void load();
 
     std::string root_;

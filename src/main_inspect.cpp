@@ -23,6 +23,8 @@
 #include "zip_reader.h"
 
 #include <cstring>
+#include <cctype>
+#include <cstdio>
 #include <iostream>
 #include <set>
 #include <string>

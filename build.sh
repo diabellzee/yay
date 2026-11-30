@@ -44,7 +44,12 @@ OUT_DIR="$SCRIPT_DIR/bin"
 CMAKE_BUILD_TYPE="Release"
 [ "$BUILD_TYPE" = "debug" ] && CMAKE_BUILD_TYPE="Debug"
 
-cmake -B "$BUILD_DIR" \
+# -Wno-deprecated: the NDK's own android.toolchain.cmake / android-legacy.toolchain.cmake
+# still declare `cmake_minimum_required(VERSION 3.6)`, which newer CMake flags with
+# "Compatibility with CMake < 3.10 will be removed". It is a file inside the NDK
+# (not ours to edit), so silence just that class of warning for this configure.
+# This project's own CMakeLists.txt requires 3.22.
+cmake -B "$BUILD_DIR" -Wno-deprecated \
     -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
     -DANDROID_ABI="$ABI" \
     -DANDROID_PLATFORM="android-$ANDROID_API" \

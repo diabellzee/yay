@@ -26,13 +26,13 @@ public:
     // Undo every change this engine ever made (knobs, Settings, rules).
     void restore_all();
 
-    [[nodiscard]] Json status(const NetConfig& cfg) const;
+    [[nodiscard]] Json status() const;
     [[nodiscard]] const std::string& applied_profile() const noexcept { return profile_; }
 
 private:
     void apply_profile(const NetConfig& cfg, std::string_view profile);
     void apply_tcp(const NetConfig& cfg, std::string_view profile);
-    void apply_toggles(const NetConfig& cfg, std::string_view profile);
+    void apply_toggles(const NetConfig& cfg);
     void apply_rules(const NetConfig& cfg);
 
     void set_ipv6(bool on);

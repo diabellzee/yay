@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <cstdio>
 #include <unistd.h>
 
 // ─── Data paths — all under /data/adb/yay/ ───────────────────────────────────

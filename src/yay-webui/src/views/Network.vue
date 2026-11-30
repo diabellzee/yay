@@ -9,6 +9,11 @@
 
     <div class="scrollbar-hidden pb-safe-nav flex-1 min-h-0 overflow-y-auto">
       <div class="max-w-2xl mx-auto px-5 py-2 space-y-4">
+        <!-- Private DNS: its own daemon, independent of the engine switch below -->
+        <h2 class="px-1 text-xs font-medium text-primary uppercase tracking-wide">Private DNS</h2>
+        <PrivateDnsCard @toast="showToast" />
+
+        <h2 class="px-1 pt-2 text-xs font-medium text-primary uppercase tracking-wide">Network engine</h2>
         <Skeleton v-if="store.loading" :rows="4" />
 
         <template v-else>
@@ -138,6 +143,7 @@ import LoadingSpinner from '@/components/ui/LoadingSpinner.vue'
 import ToggleSwitch from '@/components/ui/ToggleSwitch.vue'
 import SelectField from '@/components/ui/SelectField.vue'
 import AppPicker from '@/components/ui/AppPicker.vue'
+import PrivateDnsCard from '@/components/ui/PrivateDnsCard.vue'
 import Ripple from '@/components/ui/Ripple.vue'
 import Snackbar from '@/components/ui/Snackbar.vue'
 import ChevronRight from '@/components/icons/ChevronRight.vue'

@@ -96,6 +96,8 @@ add_executable(yay_watch
 add_executable(yay_dns
     src/main_dns.cpp
     src/dns_policy.cpp
+    src/daemon_util.cpp
+    src/netlink_util.cpp
     src/logger.cpp
     src/json_config.cpp
     src/exec_util.cpp

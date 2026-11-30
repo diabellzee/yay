@@ -2,6 +2,8 @@
 #include "logger.h"
 
 #include <array>
+#include <cerrno>
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <fcntl.h>

@@ -57,33 +57,35 @@ describe('whole app, every tab', () => {
     // Rules rows use identity keys + lazy rows, and toggling one flips real state
     expect(document.querySelectorAll('.lazy-row').length).toBeGreaterThan(0)
 
-    // Network tab: engine off by default, so everything below it is inert
+    // Network tab: Private DNS lives here now, engine off by default
     await router.push('/net')
     await waitFor(() => {
+      expect(document.body.textContent).toContain('Auto Private DNS')
+      expect(document.body.textContent).toContain('Wi-Fi provider preset')
       expect(document.body.textContent).toContain('Network engine')
       expect(document.body.textContent).toContain('Smart Auto')
       expect(document.body.textContent).toContain('Disable IPv6')
       expect(document.querySelector('.skeleton')).toBeNull()
     })
     expect(document.querySelector('.opacity-45')).not.toBeNull()   // engine off -> dimmed + pointer-events-none
+    // the DNS card is NOT inside the dimmed engine group: it works on its own
+    expect(document.querySelector('.opacity-45 [data-test="dns-card"]')).toBeNull()
 
-    // Settings (reached like the Home gear does)
+    // DNS toggle with an empty NextDNS host: refused, switch remounted back to OFF
+    const dnsBox = () => document.querySelector('[data-test="dns-card"] input[type=checkbox]')
+    dnsBox().checked = true; dnsBox().dispatchEvent(new Event('change'))
+    await waitFor(() => {
+      expect(dnsBox().checked).toBe(false)
+      expect(document.querySelector('[data-test="dns-card"] .toggle-thumb.on')).toBeNull()
+    })
+
+    // Settings no longer carries any DNS UI
     await router.push('/settings')
     await waitFor(() => {
       expect(document.querySelectorAll('main .page').length).toBe(1)
-      expect(document.body.textContent).toContain('Auto Private DNS')
-      expect(document.body.textContent).toContain('Wi-Fi provider preset')
+      expect(document.body.textContent).toContain('Diagnostics')
     })
-
-    // DNS toggle with an empty NextDNS host: refused, switch remounted back to OFF
-    const dnsToggle = () => document.querySelectorAll('label.relative input[type=checkbox]')
-    const inputs = dnsToggle(); const dnsInput = inputs[inputs.length - 1]
-    dnsInput.checked = true; dnsInput.dispatchEvent(new Event('change'))
-    await waitFor(() => {
-      const after = dnsToggle(); const last = after[after.length - 1]
-      expect(last.checked).toBe(false)
-      expect(document.querySelector('.toggle-thumb.on')).toBeNull()
-    })
+    expect(document.body.textContent).not.toContain('Auto Private DNS')
 
     w.unmount()
     expect(warnings).toEqual([])                                 // zero Vue warnings / console errors

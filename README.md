@@ -1,4 +1,4 @@
-# yay v1.5
+# yay v1.5.1
 
 Personal Android system tweaks as a Magisk module.  
 **ARM64 only. Android 11 (API 30) minimum, optimized for Android 12+ (API 31).**
@@ -262,7 +262,7 @@ type, and does nothing else:
 | Nothing usable (airplane mode, no signal) | left untouched |
 
 **Opt-in.** It needs your own NextDNS endpoint, which no default can supply.
-Enable it in the WebUI (*Settings → Auto Private DNS*), or edit
+Enable it in the WebUI (*Network → Private DNS*), or edit
 `/data/adb/yay/config/dns_config.json`:
 
 ```json
@@ -418,7 +418,7 @@ and tested. Opt-in — enable it in the WebUI's **Network** tab.
 | `tcp_abort_on_overflow=1` in the game preset | 0 everywhere (it only resets connections when an accept queue overflows — meaningless for a client) |
 | `service.sh` waits in a loop for `wpa_supplicant.conf` before starting anything | no such wait |
 | Uninstall forces `private_dns_mode=off` | uninstall restores what it changed and never touches your Private DNS |
-| Private DNS flip (screen-on poll, `sleep(3)`, no manual-override handling) | superseded by `yay_dns` (event-driven, respects manual changes); PingPimp's provider list is available as presets in Settings |
+| Private DNS flip (screen-on poll, `sleep(3)`, no manual-override handling) | superseded by `yay_dns` (event-driven, respects manual changes); PingPimp's provider list is available as presets in the Network tab's Private DNS card |
 
 ### Not ported, on purpose
 
@@ -578,6 +578,30 @@ yay/
 
 ## Changelog
 
+**v1.5.1**
+- **Private DNS now lives in the Network tab** (its own card at the top, independent
+  of the engine switch) instead of Settings. Same daemon, same config.
+- **Clean NDK build:**
+  - `net_engine.cpp` was missing `<unistd.h>` (`access`, `F_OK`): glibc pulls it in
+    transitively, bionic does not. Fixed, along with every other file that relied on
+    a transitive include (`rename`, `snprintf`, `strtol`, `EINTR`, `std::min`, …).
+    `scripts/check_includes.py` now catches this class of bug in a second, and runs
+    first in CI.
+  - `main_watch.cpp`: dropped the `inotify_rm_watch()` call. Its second parameter is
+    `int` in glibc but `uint32_t` in bionic, so no cast is warning-free on both; the
+    process `_exit`s right after closing the fd, which releases every watch anyway.
+  - NDK's own toolchain files trigger "Compatibility with CMake < 3.10 …";
+    `build.sh` passes `-Wno-deprecated` (this project requires CMake 3.22).
+  - CI actions moved to their Node 24 releases: `checkout@v5`,
+    `upload-artifact@v6`, `setup-android@v4` (checked against each `action.yml`;
+    `upload-artifact@v5` is still Node 20).
+- `yay_dns` now uses the shared `daemon_util` / `netlink_util` like `yay_net`
+  (−273 lines, one tested implementation); behaviour unchanged, full regression run.
+- Cleanups: placeholder parameters and a duplicated restore loop removed; five
+  unreferenced UI components deleted (`Info`, `Checkbox`, `DropdownMenu`,
+  `MenuItem`, `RadioButton`); `scripts/check_link.py` links every CMake target
+  from its declared sources to catch a missing source before an NDK build does.
+
 **v1.5**
 - New **network engine** (`yay_net`, opt-in) — a port of PingPimp: profiles,
   Smart Auto by foreground app, TCP choice, per-app Boost / Isolate, and a
@@ -586,7 +610,7 @@ yay/
   dedicated iptables chains replaced atomically. See the section above for
   what changed from PingPimp and what was deliberately not ported.
 - WebUI: new **Network** tab (grouped like PingPimp's Config page), app pickers
-  with real launcher icons, DNS provider presets in Settings (86 providers).
+  with real launcher icons, DNS provider presets (86 providers; moved to the Network tab in v1.5.1).
 - `uninstall.sh`: stops the daemons and runs `yay_net --restore`.
 - Shared `daemon_util` / `netlink_util`; new unit tests for the policy logic and
   the knob store; WebUI tests for the store, picker and every tab.

@@ -227,7 +227,9 @@ int main(int /*argc*/, char* /*argv*/[]) {
     }
 
     Logger::info("yay_watch: stopping");
-    inotify_rm_watch(ifd, wd);
+    // No inotify_rm_watch(): closing the inotify fd releases every watch, and
+    // the call's second parameter is `int` in glibc but `uint32_t` in bionic,
+    // so there is no spelling of it that is warning-free on both.
     close(ifd);
     _exit(0);
 }

@@ -21,10 +21,12 @@
 //  * Single instance via a POSIX record lock (released by the kernel on any
 //    kind of process death, so there is never a stale lockfile to clean up).
 
+#include "daemon_util.h"
 #include "dns_policy.h"
 #include "exec_util.h"
 #include "json_config.h"
 #include "logger.h"
+#include "netlink_util.h"
 
 #include <algorithm>
 #include <array>
@@ -40,15 +42,11 @@
 
 #include <fcntl.h>
 #include <ifaddrs.h>
-#include <linux/netlink.h>
-#include <linux/rtnetlink.h>
 #include <net/if.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <sys/socket.h>
-#include <sys/stat.h>
 #include <sys/types.h>
-#include <sys/wait.h>
 #include <unistd.h>
 
 namespace {
@@ -72,140 +70,13 @@ constexpr int kApplyAttempts = 3;
 // this many debounce windows after the first event of a burst.
 constexpr int kMaxDebounceStretch = 5;
 
-// ─── small RAII fd ───────────────────────────────────────────────────────────
+// ─── shared plumbing (daemon_util / netlink_util) ───────────────────────────
 
-class Fd {
-public:
-    explicit Fd(int fd = -1) noexcept : fd_(fd) {}
-    Fd(const Fd&) = delete;
-    Fd& operator=(const Fd&) = delete;
-    Fd(Fd&& o) noexcept : fd_(o.fd_) { o.fd_ = -1; }
-    Fd& operator=(Fd&& o) noexcept
-    {
-        if (this != &o) {
-            reset();
-            fd_ = o.fd_;
-            o.fd_ = -1;
-        }
-        return *this;
-    }
-    ~Fd() noexcept { reset(); }
+using daemon_util::Fd;
+using daemon_util::Signals;
 
-    [[nodiscard]] int get() const noexcept { return fd_; }
-    [[nodiscard]] bool valid() const noexcept { return fd_ >= 0; }
-
-    void reset() noexcept
-    {
-        if (fd_ >= 0) {
-            while (::close(fd_) < 0 && errno == EINTR) {
-            }
-            fd_ = -1;
-        }
-    }
-
-private:
-    int fd_;
-};
-
-// ─── signals: self-pipe so poll() can never miss a wakeup ───────────────────
-
-volatile sig_atomic_t g_stop   = 0;
-volatile sig_atomic_t g_reload = 0;
-int g_sig_wr = -1;
-
-void on_signal(int sig)
-{
-    const int saved = errno;
-    if (sig == SIGHUP) {
-        g_reload = 1;
-    } else {
-        g_stop = 1;
-    }
-    if (g_sig_wr >= 0) {
-        const char c = 0;
-        static_cast<void>(::write(g_sig_wr, &c, 1));
-    }
-    errno = saved;
-}
-
-void drain_fd(int fd) noexcept
-{
-    char buf[64];
-    while (::read(fd, buf, sizeof(buf)) > 0) {
-    }
-}
-
-// Sleep up to `ms`, but return early (true) if asked to stop.
-[[nodiscard]]
-bool wait_ms(int sig_rd, int ms) noexcept
-{
-    using clock = std::chrono::steady_clock;
-    const auto end = clock::now() + std::chrono::milliseconds(ms);
-
-    while (!g_stop) {
-        const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
-            end - clock::now()).count();
-        if (left <= 0) {
-            break;
-        }
-        pollfd pfd{sig_rd, POLLIN, 0};
-        const int rc = ::poll(&pfd, 1, static_cast<int>(left));
-        if (rc > 0) {
-            drain_fd(sig_rd);
-        } else if (rc < 0 && errno != EINTR) {
-            break;
-        }
-        if (g_reload) {
-            break; // let the main loop pick the reload up promptly
-        }
-    }
-    return g_stop != 0;
-}
-
-// ─── lock / single instance ──────────────────────────────────────────────────
-
-[[nodiscard]]
-Fd acquire_lock()
-{
-    Fd fd(::open(kLockPath, O_RDWR | O_CREAT | O_CLOEXEC, 0600));
-    if (!fd.valid()) {
-        return Fd();
-    }
-
-    flock fl{};
-    fl.l_type = F_WRLCK;
-    fl.l_whence = SEEK_SET;
-    if (::fcntl(fd.get(), F_SETLK, &fl) != 0) {
-        return Fd(); // held by another instance
-    }
-
-    // Informational only (humans doing `cat`) — the lock is the truth.
-    if (::ftruncate(fd.get(), 0) == 0) {
-        char line[24];
-        const int n = std::snprintf(line, sizeof(line), "%d\n", static_cast<int>(::getpid()));
-        if (n > 0) {
-            static_cast<void>(::write(fd.get(), line, static_cast<size_t>(n)));
-        }
-    }
-    return fd;
-}
-
-// pid of the running daemon, or 0.
-[[nodiscard]]
-pid_t lock_holder() noexcept
-{
-    Fd fd(::open(kLockPath, O_RDWR | O_CLOEXEC));
-    if (!fd.valid()) {
-        return 0;
-    }
-    flock fl{};
-    fl.l_type = F_WRLCK;
-    fl.l_whence = SEEK_SET;
-    if (::fcntl(fd.get(), F_GETLK, &fl) != 0 || fl.l_type == F_UNLCK) {
-        return 0;
-    }
-    return fl.l_pid;
-}
+[[nodiscard]] Fd acquire_lock() { return daemon_util::acquire_lock(kLockPath); }
+[[nodiscard]] pid_t lock_holder() noexcept { return daemon_util::lock_holder(kLockPath); }
 
 // ─── config ──────────────────────────────────────────────────────────────────
 
@@ -380,9 +251,9 @@ bool verify_written(const DnsSetting& target, const Wrote& wrote)
 
 // Write + verify. Only a verified write counts as applied.
 [[nodiscard]]
-bool apply_verified(int sig_rd, DnsSetting cur, const DnsSetting& target)
+bool apply_verified(const Signals& sig, DnsSetting cur, const DnsSetting& target)
 {
-    for (int attempt = 1; attempt <= kApplyAttempts && !g_stop; ++attempt) {
+    for (int attempt = 1; attempt <= kApplyAttempts && !Signals::stop_requested(); ++attempt) {
         Wrote wrote;
         if (write_target(cur, target, wrote) && verify_written(target, wrote)) {
             return true;
@@ -398,7 +269,7 @@ bool apply_verified(int sig_rd, DnsSetting cur, const DnsSetting& target)
         }
         Logger::warn("yay_dns: write attempt " + std::to_string(attempt) + "/" +
                      std::to_string(kApplyAttempts) + " did not stick");
-        if (attempt < kApplyAttempts && wait_ms(sig_rd, 500 * attempt)) {
+        if (attempt < kApplyAttempts && daemon_util::wait_ms(sig, 500 * attempt)) {
             break;
         }
     }
@@ -497,119 +368,6 @@ std::string fmt(const DnsSetting& s)
            (s.host.empty() ? std::string() : (" " + s.host));
 }
 
-// ─── netlink ─────────────────────────────────────────────────────────────────
-
-[[nodiscard]]
-Fd open_netlink()
-{
-    Fd fd(::socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC | SOCK_NONBLOCK, NETLINK_ROUTE));
-    if (!fd.valid()) {
-        return Fd();
-    }
-
-    sockaddr_nl sa{};
-    sa.nl_family = AF_NETLINK;
-    // Link up/down + address add/remove only. No routes, no neighbours, no
-    // rules: those are far chattier and carry nothing we need.
-    sa.nl_groups = RTMGRP_LINK | RTMGRP_IPV4_IFADDR | RTMGRP_IPV6_IFADDR;
-
-    if (::bind(fd.get(), reinterpret_cast<const sockaddr*>(&sa), sizeof(sa)) != 0) {
-        return Fd();
-    }
-    return fd;
-}
-
-[[nodiscard]]
-constexpr size_t nl_align(size_t n) noexcept
-{
-    return (n + 3U) & ~static_cast<size_t>(3U);
-}
-
-// Is an event on interface `index` worth waking up for? Events for tun*,
-// dummy*, lo, v4-wlan0, p2p-*, ... are noise. If the index can no longer be
-// resolved the interface just vanished (rmnet_data* are torn down on
-// disconnect) — treat that as relevant rather than guess.
-[[nodiscard]]
-bool iface_relevant(unsigned index, const AutoDnsConfig& cfg) noexcept
-{
-    char name[IF_NAMESIZE] = {};
-    if (::if_indextoname(index, name) == nullptr) {
-        return true;
-    }
-    return classify_iface(name, cfg) != IfaceClass::Other;
-}
-
-// Drain everything queued; true if at least one event mattered.
-[[nodiscard]]
-bool drain_netlink(int nl, const AutoDnsConfig& cfg)
-{
-    bool relevant = false;
-    alignas(8) char buf[8192];
-
-    for (;;) {
-        const ssize_t n = ::recv(nl, buf, sizeof(buf), MSG_DONTWAIT);
-        if (n < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            if (errno == ENOBUFS) {
-                relevant = true; // kernel dropped events — re-evaluate from scratch
-                continue;
-            }
-            break; // EAGAIN or hard error
-        }
-        if (n == 0) {
-            break;
-        }
-
-        const auto len = static_cast<size_t>(n);
-        size_t off = 0;
-        while (off + sizeof(nlmsghdr) <= len) {
-            nlmsghdr h{};
-            std::memcpy(&h, buf + off, sizeof(h));
-            if (h.nlmsg_len < sizeof(h) || off + h.nlmsg_len > len) {
-                break;
-            }
-
-            const char* payload = buf + off + NLMSG_HDRLEN;
-            const size_t plen = h.nlmsg_len - NLMSG_HDRLEN;
-
-            switch (h.nlmsg_type) {
-                case RTM_NEWLINK:
-                case RTM_DELLINK:
-                    if (plen >= sizeof(ifinfomsg)) {
-                        ifinfomsg m{};
-                        std::memcpy(&m, payload, sizeof(m));
-                        if (m.ifi_index > 0 &&
-                            iface_relevant(static_cast<unsigned>(m.ifi_index), cfg)) {
-                            relevant = true;
-                        }
-                    }
-                    break;
-                case RTM_NEWADDR:
-                case RTM_DELADDR:
-                    if (plen >= sizeof(ifaddrmsg)) {
-                        ifaddrmsg m{};
-                        std::memcpy(&m, payload, sizeof(m));
-                        // Link-local v6 churn accompanies every link event we
-                        // already see; skipping it just trims wakeups.
-                        const bool link_scope =
-                            m.ifa_family == AF_INET6 && m.ifa_scope == RT_SCOPE_LINK;
-                        if (!link_scope && iface_relevant(m.ifa_index, cfg)) {
-                            relevant = true;
-                        }
-                    }
-                    break;
-                default:
-                    break;
-            }
-
-            off += nl_align(h.nlmsg_len);
-        }
-    }
-    return relevant;
-}
-
 // ─── one evaluation ──────────────────────────────────────────────────────────
 
 // What the last evaluation concluded, so an event that did not change the
@@ -624,7 +382,7 @@ struct EvalMemo {
 
 // Look at the network, compare with Settings, act per decide().
 // Returns a one-line summary (also logged when something changed).
-std::string evaluate(int sig_rd, Tracker& tr, EvalMemo& memo, const AutoDnsConfig& cfg)
+std::string evaluate(const Signals& sig, Tracker& tr, EvalMemo& memo, const AutoDnsConfig& cfg)
 {
     const NetKind net = detect_network(cfg);
     if (net == NetKind::None) {
@@ -671,7 +429,7 @@ std::string evaluate(int sig_rd, Tracker& tr, EvalMemo& memo, const AutoDnsConfi
         }
 
         case Verdict::Apply: {
-            if (apply_verified(sig_rd, *cur, d.target)) {
+            if (apply_verified(sig, *cur, d.target)) {
                 note_applied(tr, d.target);
                 memo.settled = true;
                 const std::string msg = prefix + fmt(*cur) + " -> " + fmt(d.target) +
@@ -716,25 +474,15 @@ int run_daemon()
     }
 
     // Signals: self-pipe, handlers installed before anything blocks.
-    int pipefd[2] = {-1, -1};
-    if (::pipe2(pipefd, O_CLOEXEC | O_NONBLOCK) != 0) {
-        Logger::err("yay_dns: pipe2 failed");
+    Signals sig;
+    if (!sig.install()) {
+        Logger::err("yay_dns: cannot install signal handlers");
         return 1;
     }
-    Fd sig_rd(pipefd[0]);
-    Fd sig_wr(pipefd[1]);
-    g_sig_wr = sig_wr.get();
-
-    struct sigaction sa{};
-    sa.sa_handler = on_signal;
-    sigemptyset(&sa.sa_mask);
-    ::sigaction(SIGTERM, &sa, nullptr);
-    ::sigaction(SIGINT, &sa, nullptr);
-    ::sigaction(SIGHUP, &sa, nullptr);
 
     // Subscribe BEFORE the first evaluation so a change that lands while
     // we are still waiting on Settings is not lost.
-    Fd nl = open_netlink();
+    Fd nl(netlink_util::open_route_socket());
     if (!nl.valid()) {
         Logger::err("yay_dns: cannot open NETLINK_ROUTE socket");
         return 1;
@@ -746,16 +494,16 @@ int run_daemon()
     // Boot: `cmd settings` may not answer yet even after boot_completed.
     // Bounded one-shot wait — this is the only startup polling there is.
     bool ready = false;
-    for (int i = 0; i < kSettingsReadyTries && !g_stop; ++i) {
+    for (int i = 0; i < kSettingsReadyTries && !Signals::stop_requested(); ++i) {
         if (settings_get(kKeyMode)) {
             ready = true;
             break;
         }
-        if (wait_ms(sig_rd.get(), kSettingsReadyStepMs)) {
+        if (daemon_util::wait_ms(sig, kSettingsReadyStepMs)) {
             break;
         }
     }
-    if (!ready && !g_stop) {
+    if (!ready && !Signals::stop_requested()) {
         Logger::warn("yay_dns: Settings Provider not ready after waiting, "
                      "continuing — will retry on the next network event");
     }
@@ -781,9 +529,8 @@ int run_daemon()
     auto first = clock::now();         // first event of the current burst
     auto deadline = first;
 
-    while (!g_stop && !quit) {
-        if (g_reload) {
-            g_reload = 0;
+    while (!Signals::stop_requested() && !quit) {
+        if (Signals::take_reload()) {
             AutoDnsConfig fresh;
             std::string err;
             switch (load_config(fresh, &err)) {
@@ -819,7 +566,7 @@ int run_daemon()
 
         pollfd fds[2] = {
             {nl.get(), POLLIN, 0},
-            {sig_rd.get(), POLLIN, 0},
+            {sig.fd(), POLLIN, 0},
         };
         const int rc = ::poll(fds, 2, timeout_ms);
         if (rc < 0) {
@@ -831,11 +578,15 @@ int run_daemon()
         }
 
         if ((fds[1].revents & POLLIN) != 0) {
-            drain_fd(sig_rd.get());
+            sig.drain();
         }
 
         if ((fds[0].revents & (POLLIN | POLLERR | POLLHUP)) != 0) {
-            if (drain_netlink(nl.get(), cfg)) {
+            const bool changed = netlink_util::drain_route_events(
+                nl.get(), [&cfg](std::string_view name) {
+                    return classify_iface(name, cfg) != IfaceClass::Other;
+                });
+            if (changed) {
                 const auto now = clock::now();
                 if (!pending) {
                     pending = true;
@@ -850,12 +601,11 @@ int run_daemon()
 
         if (pending && clock::now() >= deadline) {
             pending = false;
-            static_cast<void>(evaluate(sig_rd.get(), tr, memo, cfg));
+            static_cast<void>(evaluate(sig, tr, memo, cfg));
         }
     }
 
     Logger::info("yay_dns: stopping");
-    g_sig_wr = -1;
     return 0;
 }
 
@@ -885,40 +635,12 @@ int cmd_start()
             return 2;
     }
 
-    const pid_t p1 = ::fork();
-    if (p1 < 0) {
+    if (!daemon_util::detach_and_run(run_daemon)) {
         std::fputs("yay_dns: fork failed\n", stderr);
         return 1;
     }
-    if (p1 > 0) {
-        int status = 0;
-        static_cast<void>(::waitpid(p1, &status, 0));
-        std::puts("yay_dns: started");
-        return 0;
-    }
-
-    // Intermediate child: new session, then fork again so the daemon is
-    // never a session leader and can't reacquire a controlling terminal.
-    ::setsid();
-    const pid_t p2 = ::fork();
-    if (p2 != 0) {
-        _exit(p2 < 0 ? 1 : 0);
-    }
-
-    // Detach stdio fully — a caller capturing our output (KernelSU WebUI
-    // exec) would otherwise wait for an EOF that never comes.
-    ::umask(077);
-    static_cast<void>(::chdir("/"));
-    const int devnull = ::open("/dev/null", O_RDWR);
-    if (devnull >= 0) {
-        ::dup2(devnull, STDIN_FILENO);
-        ::dup2(devnull, STDOUT_FILENO);
-        ::dup2(devnull, STDERR_FILENO);
-        if (devnull > STDERR_FILENO) {
-            ::close(devnull);
-        }
-    }
-    _exit(run_daemon());
+    std::puts("yay_dns: started");
+    return 0;
 }
 
 int cmd_stop()
@@ -957,7 +679,8 @@ int cmd_once()
 
     Tracker tr;
     EvalMemo memo;
-    std::puts(evaluate(-1, tr, memo, cfg).c_str()); // fd -1: poll() just sleeps
+    const Signals sig; // never install()ed: no signal fd, wait_ms() just sleeps
+    std::puts(evaluate(sig, tr, memo, cfg).c_str());
     return 0;
 }
 
