@@ -6,36 +6,47 @@
 
 namespace axml {
 
+// Decoder for the compiled (binary) AndroidManifest.xml inside an APK — the
+// "AXML" chunk format documented in AOSP's ResourceTypes.h. Scoped to what
+// yay_inspect needs: the four component kinds and the facts about each that
+// matter when deciding what to disable.
+
 enum class ComponentType { Activity, Service, Receiver, Provider };
 
 struct Component {
-    ComponentType type;
-    std::string   name;      // fully-qualified class name (already resolved
-                              // against the manifest package + leading '.')
-    bool          exported = false; // explicit android:exported value if
-                                     // present; see `exported_explicit`
-    bool          exported_explicit = false; // false = fell back to the
-                                              // intent-filter-implied default
-    bool          enabled = true;
+    ComponentType type = ComponentType::Activity;
+    std::string name;                  // fully-qualified class name
+
+    // Effective value: the explicit attribute if present, otherwise what the
+    // platform implies (intent filter => exported; providers: targetSdk < 17).
+    bool exported = false;
+    bool exported_explicit = false;
+
+    bool enabled = true;               // manifest default; false only if explicitly false
+    bool enabled_is_resource = false;  // android:enabled was a @bool reference — the real
+                                       // default is in resources.arsc, which we do not resolve
+
+    bool has_intent_filter = false;
+    bool launcher = false;             // MAIN + LAUNCHER (or LEANBACK_LAUNCHER) filter
+
+    std::string permission;
+    std::string process;
+    std::string authorities;           // providers
+    std::vector<std::string> actions;     // distinct, capped
+    std::vector<std::string> categories;  // distinct, capped
 };
 
-// Parses a compiled AndroidManifest.xml (the binary AXML format found
-// inside every APK — NOT text XML) and returns every <activity>,
-// <service>, <receiver>, and <provider> declared directly under
-// <application>. Component names are resolved to fully-qualified form
-// (a leading "." is expanded against the manifest's package attribute,
-// matching how PackageManager itself resolves android:name).
-//
-// This is intentionally narrow: no styles, no resource-reference
-// resolution, no attributes beyond name/exported/enabled — anything
-// requiring the resource table (arsc) is out of scope, since manifest
-// component declarations essentially never use resource references for
-// these particular attributes in practice.
-//
-// Returns an empty vector on any parse failure (never throws) — the
-// caller (main_inspect) is expected to treat "no components found" and
-// "failed to parse" the same way: nothing to show the user.
-[[nodiscard]]
-std::vector<Component> parse_manifest_components(std::string_view axml_bytes) noexcept;
+struct Manifest {
+    bool ok = false;
+    std::string package;
+    int target_sdk = 1;                // platform default when <uses-sdk> says nothing
+    std::vector<Component> components;
+};
+
+// Never throws; a malformed file yields ok == false and no components.
+[[nodiscard]] Manifest parse_manifest(std::string_view axml_bytes) noexcept;
+
+// Kept for callers that only want the list.
+[[nodiscard]] std::vector<Component> parse_manifest_components(std::string_view axml_bytes) noexcept;
 
 } // namespace axml

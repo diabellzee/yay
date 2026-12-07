@@ -34,6 +34,7 @@
                   @update:modelValue="store.toggleGame(store.indexOf(g))"
                   @click.stop
                   @pointerdown.stop class="shrink-0" />
+                <AppIcon :pkg="g.package" :label="g.note" :size="36" />
                 <div class="flex-1 min-w-0">
                   <p class="text-sm font-medium text-on-surface truncate">{{ g.note || g.package }}</p>
                   <p class="text-xs text-on-surface-variant truncate">{{ g.package }}</p>
@@ -58,16 +59,44 @@
     </div>
 
     <!-- FAB -->
-    <button @click="openAdd"
-      class="fixed bottom-24 right-5 w-14 h-14 bg-primary rounded-2xl flex items-center justify-center
+    <button @click="openAdd" aria-label="Add game"
+      style="bottom: calc(var(--nav-height, 64px) + 16px)"
+      class="fixed right-5 w-14 h-14 bg-primary rounded-2xl flex items-center justify-center
              text-on-primary shadow-lg active:opacity-80 transition-opacity z-10">
       <PlusIcon />
     </button>
 
+    <AppPicker :show="pickerOpen" mode="pick" title="Choose a game"
+      description="Pick the installed app to add." allow-manual
+      @pick="onPick" @manual="openManual" @close="pickerOpen = false" />
+
+    <Modal :show="manualOpen" title="Enter package name" @close="manualOpen = false">
+      <div class="px-4 py-2 space-y-2">
+        <InputField v-model="manualPkg" label="Package" placeholder="com.example.game" />
+        <p v-if="manualPkg && !isValidPackageName(manualPkg)" class="text-[11px] text-error">
+          Not a valid Android package name (e.g. com.example.game)
+        </p>
+      </div>
+      <template #actions>
+        <button @click="manualOpen = false" class="px-4 py-2 text-sm font-medium text-on-surface-variant">Cancel</button>
+        <button @click="confirmManual" :disabled="!isValidPackageName(manualPkg)"
+          class="px-4 py-2 text-sm font-medium text-primary disabled:opacity-40">Use</button>
+      </template>
+    </Modal>
+
     <!-- Edit/Add modal -->
     <Modal :show="editModal" :title="editIdx === null ? 'Add game' : 'Edit game'" @close="editModal = false">
       <div class="px-4 py-2 space-y-3">
-        <InputField v-model="form.package" label="Package name" placeholder="com.example.game" />
+        <div class="flex items-center gap-3 bg-surface-container rounded-xl px-3 py-2.5">
+          <AppIcon :pkg="form.package" :label="form.note" :size="40" />
+          <div class="min-w-0 flex-1">
+            <p class="text-sm text-on-surface truncate">{{ form.note || form.package || 'No app chosen' }}</p>
+            <p class="text-xs text-on-surface-variant truncate">{{ form.package || 'Tap Choose to pick an installed app' }}</p>
+          </div>
+          <button @click="pickerOpen = true" class="shrink-0 px-3 h-9 rounded-full text-sm font-medium text-primary">
+            {{ form.package ? 'Change' : 'Choose' }}
+          </button>
+        </div>
         <InputField v-model="form.note"    label="Display name (optional)" placeholder="My Game" />
         <div>
           <label class="block text-xs text-on-surface-variant mb-1">Downscale</label>
@@ -141,6 +170,9 @@ import LoadingSpinner from '@/components/ui/LoadingSpinner.vue'
 import Skeleton from '@/components/ui/Skeleton.vue'
 import Snackbar      from '@/components/ui/Snackbar.vue'
 import InputField    from '@/components/ui/InputField.vue'
+import AppIcon       from '@/components/ui/AppIcon.vue'
+import AppPicker     from '@/components/ui/AppPicker.vue'
+import { isValidPackageName } from '@/helpers/bridge'
 import SearchIcon    from '@/components/icons/Search.vue'
 import CloseIcon     from '@/components/icons/Close.vue'
 import PlusIcon      from '@/components/icons/Plus.vue'
@@ -214,10 +246,54 @@ function downscaleBadgeClass(d) {
 function showToast(msg) { toast.value = msg; setTimeout(() => (toast.value = ''), 2500) }
 onMounted(() => store.load())
 
+// Add flow: FAB -> app picker -> the usual game form with the app filled in.
+// Picking an app that is already in the list opens THAT entry instead of
+// creating a duplicate.
+const pickerOpen = ref(false)
+const manualOpen = ref(false)
+const manualPkg  = ref('')
+let autoNote = '' // the label we filled in ourselves, so changing app can replace it but never a typed name
+
 function openAdd() {
+  pickerOpen.value = true
+}
+
+function applyPick(pkg, label) {
+  const name = label && label !== pkg ? label : ''
+  form.package = pkg
+  if (!form.note || form.note === autoNote) form.note = name
+  autoNote = name
+}
+
+function onPick(pkg, label) {
+  pickerOpen.value = false
+  manualOpen.value = false
+
+  if (editModal.value) {           // "Change" inside the open form
+    applyPick(pkg, label)
+    return
+  }
+  const existing = store.games.findIndex((g) => g.package === pkg)
+  if (existing >= 0) {
+    openEdit(existing)
+    return
+  }
   editIdx.value = null
+  autoNote = ''
   Object.assign(form, { package: '', note: '', downscale: 0.7, cleanup_logs: false, logDirsRaw: '' })
+  applyPick(pkg, label)
   editModal.value = true
+}
+
+function openManual() {
+  pickerOpen.value = false
+  manualPkg.value = ''
+  manualOpen.value = true
+}
+
+function confirmManual() {
+  const pkg = manualPkg.value.trim()
+  if (isValidPackageName(pkg)) onPick(pkg, '')
 }
 
 function openEdit(i) {

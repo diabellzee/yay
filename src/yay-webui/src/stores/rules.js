@@ -61,7 +61,11 @@ export const useRulesStore = defineStore('rules', () => {
     return dryRunRules()
   }
 
+  const hasComponent = (pkg, comp) => components.value.some((c) => c.package === pkg && c.component === comp)
+
+  /** @returns {boolean} false when an entry for this package+component already exists */
   function addComponent(entry) {
+    if (hasComponent(entry.package, entry.component)) return false
     components.value.push({
       package: entry.package,
       component: entry.component,
@@ -69,6 +73,7 @@ export const useRulesStore = defineStore('rules', () => {
       enabled: true,
       note: entry.note ?? '',
     })
+    return true
   }
 
   function removeComponent(idx) { components.value.splice(idx, 1) }
@@ -76,9 +81,11 @@ export const useRulesStore = defineStore('rules', () => {
     components.value[idx].enabled = !components.value[idx].enabled
   }
 
+  /** @returns {boolean} false when an override for this package+op already exists */
   function addAppop(entry) {
     const trimmedOp = String(entry.op).trim()
     const numericOp = /^-?\d+$/.test(trimmedOp) ? parseInt(trimmedOp, 10) : trimmedOp
+    if (appops.value.some((a) => a.package === entry.package && a.op === numericOp)) return false
     appops.value.push({
       package: entry.package,
       op:      numericOp,
@@ -86,6 +93,7 @@ export const useRulesStore = defineStore('rules', () => {
       enabled: true,
       note:    entry.note ?? '',
     })
+    return true
   }
 
   function removeAppop(idx) { appops.value.splice(idx, 1) }

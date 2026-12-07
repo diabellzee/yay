@@ -2,6 +2,7 @@
   <Transition name="modal">
     <div v-if="show"
       class="fixed inset-0 z-[100] flex items-end justify-center bg-black/60 sm:items-center"
+      :style="{ paddingBottom: 'var(--inset-bottom)', paddingTop: 'var(--inset-top)' }"
       @click="closeOnOutsideClick && $emit('close')">
       <div class="bg-surface rounded-t-3xl sm:rounded-2xl w-full max-w-md max-h-[85vh]
                   flex flex-col overflow-hidden shadow-xl mx-0 sm:mx-4 modal-container"

@@ -1,0 +1,10 @@
+# SYNTHETIC sample written from AOSP's AppOpsService shell `get` output — not captured from a device.
+Uid mode: RUN_IN_BACKGROUND: ignore
+Uid mode: COARSE_LOCATION: foreground
+COARSE_LOCATION: foreground; time=+2d3h4m ago
+CAMERA: ignore; rejectTime=+5m ago
+POST_NOTIFICATION: allow; time=+3h ago
+WAKE_LOCK: allow; time=+12m ago
+READ_CLIPBOARD: deny
+START_FOREGROUND: mode=7
+OEM_CUSTOM_OP: allow

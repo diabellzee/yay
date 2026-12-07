@@ -9,6 +9,9 @@ struct OpInfo {
                               // what actually gets written into rules.json
     std::string_view label;  // short human label for the picker UI
     std::string_view category;
+    int since = 0;           // first Android API level that has this op; 0 = old enough
+                             // to assume everywhere. yay_inspect hides ops newer than the
+                             // running device, since `cmd appops set` rejects unknown ops.
 };
 
 // Sourced from AOSP frameworks/base core/java/android/app/AppOpsManager.java
@@ -122,6 +125,38 @@ inline constexpr OpInfo kKnownOps[] = {
     {"android:assist_screenshot",          "Assist screenshot",           "System"},
     {"android:read_clipboard",             "Read clipboard",              "System"},
     {"android:write_clipboard",            "Write clipboard",             "System"},
+
+    // ── Added in Android 9 – 14 (names from AOSP AppOpsManager OPSTR_*) ──
+    {"android:use_biometric",                 "Use biometrics",               "Phone & Device",     28},
+    {"android:activity_recognition",          "Physical activity",            "Phone & Device",     29},
+    {"android:read_device_identifiers",       "Read device identifiers",      "Phone & Device",     29},
+    {"android:sms_financial_transactions",    "Financial SMS",                "SMS & MMS",          29},
+    {"android:read_media_audio",              "Read audio files",             "Storage",            29},
+    {"android:write_media_audio",             "Write audio files",            "Storage",            29},
+    {"android:read_media_video",              "Read video files",             "Storage",            29},
+    {"android:write_media_video",             "Write video files",            "Storage",            29},
+    {"android:read_media_images",             "Read image files",             "Storage",            29},
+    {"android:write_media_images",            "Write image files",            "Storage",            29},
+    {"android:legacy_storage",                "Legacy storage access",        "Storage",            29},
+    {"android:no_isolated_storage",           "Bypass storage isolation",     "Storage",            29},
+    {"android:access_media_location",         "Media location (EXIF)",        "Storage",            29},
+    {"android:access_accessibility",          "Accessibility access",         "System",             29},
+    {"android:query_all_packages",            "See all installed apps",       "System",             30},
+    {"android:manage_external_storage",       "All-files access",             "Storage",            30},
+    {"android:interact_across_profiles",      "Interact across profiles",     "System",             30},
+    {"android:activate_platform_vpn",         "Activate platform VPN",        "Network",            30},
+    {"android:loader_usage_stats",            "Loader usage stats",           "Usage & Background", 30},
+    {"android:manage_ongoing_calls",          "Manage ongoing calls",         "Contacts & Calls",   31},
+    {"android:schedule_exact_alarm",          "Schedule exact alarms",        "Usage & Background", 31},
+    {"android:bluetooth_connect",             "Bluetooth connect",            "Network",            31},
+    {"android:bluetooth_advertise",           "Bluetooth advertise",          "Network",            31},
+    {"android:manage_media",                  "Manage media",                 "Storage",            31},
+    {"android:nearby_wifi_devices",           "Nearby Wi-Fi devices",         "Network",            33},
+    {"android:access_restricted_settings",    "Restricted settings",          "System",             33},
+    {"android:establish_vpn_service",         "Establish VPN service",        "Network",            33},
+    {"android:establish_vpn_manager",         "Establish VPN manager",        "Network",            33},
+    {"android:run_user_initiated_jobs",       "User-initiated jobs",          "Usage & Background", 34},
+    {"android:read_media_visual_user_selected","Selected photos & videos",    "Storage",            34},
 };
 
 inline constexpr size_t kKnownOpsCount = sizeof(kKnownOps) / sizeof(kKnownOps[0]);

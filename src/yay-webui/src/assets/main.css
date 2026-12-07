@@ -32,6 +32,21 @@
   --font-sans: 'Google Sans Flex', system-ui, sans-serif;
 }
 
+/*
+ * System-bar insets. The WebUI is drawn edge to edge, so the status bar, the
+ * gesture/navigation bar and any display cutout sit ON TOP of the page unless
+ * the page pads for them. Hosts publish the sizes under different names —
+ * KernelSU / WebUI X: --window-inset-*, others: --safe-area-inset-*, and the
+ * standard env(safe-area-inset-*) covers cutouts — so take the largest of the
+ * three. They all report the same physical size or 0, so this never double-pads.
+ */
+:root {
+  --inset-top:    max(var(--window-inset-top, 0px),    var(--safe-area-inset-top, 0px),    env(safe-area-inset-top, 0px));
+  --inset-right:  max(var(--window-inset-right, 0px),  var(--safe-area-inset-right, 0px),  env(safe-area-inset-right, 0px));
+  --inset-bottom: max(var(--window-inset-bottom, 0px), var(--safe-area-inset-bottom, 0px), env(safe-area-inset-bottom, 0px));
+  --inset-left:   max(var(--window-inset-left, 0px),   var(--safe-area-inset-left, 0px),   env(safe-area-inset-left, 0px));
+}
+
 /* ── Motion tokens (Material 3 easing) ── */
 :root {
   --ease-standard: cubic-bezier(0.2, 0, 0, 1);
@@ -140,12 +155,12 @@ button, a, nav, label, .ripple-wrapper {
  * counting, matching Encore's approach.
  */
 .pb-safe-nav {
-  padding-bottom: calc(var(--nav-height, 64px) - var(--window-inset-bottom, 0px));
+  padding-bottom: calc(var(--nav-height, 64px) - var(--inset-bottom, 0px));
 }
 
 @media (min-width: 768px) {
   .pb-safe-nav {
-    padding-bottom: calc(2rem + var(--window-inset-bottom, 0px));
+    padding-bottom: calc(2rem + var(--inset-bottom, 0px));
   }
 }
 

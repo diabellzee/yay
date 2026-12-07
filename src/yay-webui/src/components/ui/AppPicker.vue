@@ -20,23 +20,31 @@
     <div v-else-if="error" class="text-error text-sm py-6 text-center">{{ error }}</div>
     <div v-else-if="!rows.length" class="text-on-surface-variant text-sm py-8 text-center">No apps found</div>
     <div v-else class="pb-2">
-      <div v-for="r in rows" :key="r.pkg" class="lazy-row flex items-center gap-3 px-3 py-2">
-        <div class="relative w-10 h-10 shrink-0 rounded-xl overflow-hidden bg-surface-container-high
-                    flex items-center justify-center text-on-surface-variant font-medium">
-          <span>{{ (r.label || r.pkg).charAt(0).toUpperCase() }}</span>
-          <img v-if="!iconFailed[r.pkg]" :src="appIconUrl(r.pkg)" loading="lazy" decoding="async"
-            class="absolute inset-0 w-full h-full object-cover" @error="iconFailed[r.pkg] = true" alt="" />
-        </div>
+      <component :is="isPick ? Ripple : 'div'" v-for="r in rows" :key="r.pkg"
+        class="lazy-row flex items-center gap-3 px-3 py-2"
+        :class="isPick ? 'cursor-pointer rounded-xl' : ''"
+        @click="isPick && $emit('pick', r.pkg, r.label || r.pkg)">
+        <AppIcon :pkg="r.pkg" :label="r.label" :size="40" />
         <div class="min-w-0 flex-1">
           <p class="text-sm text-on-surface truncate" :class="r.selected ? 'font-medium' : ''">{{ r.label || r.pkg }}</p>
           <p class="text-xs text-on-surface-variant truncate">{{ r.pkg }}<span v-if="r.other" class="text-primary"> · {{ otherLabel }}</span></p>
         </div>
-        <ToggleSwitch :modelValue="r.selected" @update:modelValue="(v) => $emit('toggle', r.pkg, v)" />
-      </div>
+        <ChevronRight v-if="isPick" class="text-on-surface-variant shrink-0" />
+        <template v-else>
+          <span v-if="lockSelected && r.selected" class="text-[11px] text-on-surface-variant shrink-0">Added</span>
+          <ToggleSwitch :modelValue="r.selected" :disabled="lockSelected && r.selected"
+            @update:modelValue="(v) => $emit('toggle', r.pkg, v, r.label || r.pkg)" />
+        </template>
+      </component>
     </div>
 
     <template #actions>
-      <button @click="$emit('close')" class="px-4 h-10 rounded-full bg-primary text-on-primary text-sm font-medium">Done</button>
+      <button v-if="allowManual" @click="$emit('manual')"
+        class="mr-auto px-3 h-10 rounded-full text-sm font-medium text-primary">Enter package…</button>
+      <button v-if="isPick" @click="$emit('close')"
+        class="px-4 h-10 rounded-full text-sm font-medium text-on-surface-variant">Cancel</button>
+      <button v-else @click="$emit('close')"
+        class="px-4 h-10 rounded-full bg-primary text-on-primary text-sm font-medium">Done</button>
     </template>
   </Modal>
 </template>
@@ -47,7 +55,10 @@ import Modal from '@/components/ui/Modal.vue'
 import ToggleSwitch from '@/components/ui/ToggleSwitch.vue'
 import Skeleton from '@/components/ui/Skeleton.vue'
 import SearchIcon from '@/components/icons/Search.vue'
-import { listAppsDetailed, getAppLabels, appIconUrl } from '@/helpers/bridge'
+import ChevronRight from '@/components/icons/ChevronRight.vue'
+import Ripple from '@/components/ui/Ripple.vue'
+import AppIcon from '@/components/ui/AppIcon.vue'
+import { listAppsDetailed, getAppLabels } from '@/helpers/bridge'
 
 const props = defineProps({
   show: Boolean,
@@ -56,8 +67,17 @@ const props = defineProps({
   selected: { type: Array, default: () => [] },
   other: { type: Array, default: () => [] },       // packages chosen in the sibling list
   otherLabel: { type: String, default: '' },
+  // 'toggle': a switch per row (Boost / Isolate lists).
+  // 'pick':   tapping a row chooses that app and reports it (Rules / Games add flows).
+  mode: { type: String, default: 'toggle' },
+  // Rows already in `selected` show "Added" and cannot be switched off here —
+  // for lists whose entries carry data (notes, settings) that a switch would silently drop.
+  lockSelected: Boolean,
+  allowManual: Boolean,
 })
-defineEmits(['toggle', 'close'])
+defineEmits(['toggle', 'pick', 'manual', 'close'])
+
+const isPick = computed(() => props.mode === 'pick')
 
 const TABS = [
   { key: 'user', label: 'User apps' },
@@ -69,7 +89,6 @@ const rawQuery = ref('')
 const query = ref('')
 const lists = reactive({ user: null, system: null })   // null = not fetched yet
 const labels = ref({})
-const iconFailed = reactive({})
 const loadingList = ref(false)
 const error = ref('')
 

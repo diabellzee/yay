@@ -1,0 +1,59 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.example.demo"
+    android:versionCode="1" android:versionName="1.0">
+    <uses-sdk android:minSdkVersion="21" android:targetSdkVersion="30" />
+    <application android:label="Demo">
+
+        <!-- explicit exported, launcher -->
+        <activity android:name=".MainActivity" android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <!-- no exported attr, no filter -> NOT exported -->
+        <activity android:name=".InternalActivity" />
+
+        <!-- no exported attr but HAS a filter -> exported by default (pre-Android-12 apps) -->
+        <activity android:name="com.example.demo.ui.ShareActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/plain" />
+            </intent-filter>
+        </activity>
+
+        <activity-alias android:name=".AliasEntry" android:targetActivity=".MainActivity" android:exported="true" />
+
+        <service android:name=".SyncService" android:exported="false" android:process=":sync"
+            android:permission="android.permission.BIND_JOB_SERVICE" />
+
+        <!-- state comes from a resource (androidx.work style) -->
+        <service android:name="androidx.work.impl.background.systemalarm.SystemAlarmService"
+            android:enabled="@bool/use_alarm_service" android:exported="false" />
+
+        <service android:name="OddlyRelative" android:enabled="false" />
+
+        <receiver android:name=".BootReceiver" android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.LOCKED_BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
+
+        <receiver android:name="com.google.firebase.iid.FirebaseInstanceIdReceiver" android:exported="true"
+            android:permission="com.google.android.c2dm.permission.SEND">
+            <intent-filter><action android:name="com.google.android.c2dm.intent.RECEIVE" /></intent-filter>
+        </receiver>
+
+        <!-- provider, targetSdk 30 -> not exported by default -->
+        <provider android:name=".DataProvider" android:authorities="com.example.demo.data;com.example.demo.alt" />
+        <provider android:name="com.google.android.gms.ads.MobileAdsInitProvider"
+            android:authorities="com.example.demo.mobileadsinitprovider" android:exported="false" android:initOrder="100" />
+
+        <meta-data android:name="some.key" android:value="1" />
+    </application>
+</manifest>

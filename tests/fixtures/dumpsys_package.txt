@@ -1,0 +1,43 @@
+# SYNTHETIC sample written from AOSP's Settings.dumpPackageLPr structure — not captured
+# from a device. Lines starting with '#' are test-file commentary (a real dump has none;
+# the parser ignores them anyway).
+Activity Resolver Table:
+  Non-Data Actions:
+      android.intent.action.MAIN:
+        1a2b3c8 com.example.demo/.MainActivity filter 4d5e6f1
+          Action: "android.intent.action.MAIN"
+
+Packages:
+  Package [com.example.demo.extra] (aaaaaaa):
+    userId=10999
+    User 0: ceDataInode=1 installed=true hidden=false stopped=false notLaunched=false enabled=0 instant=false virtual=false
+      disabledComponents:
+        com.example.demo.NotOurs
+  Package [com.example.demo] (a1b2c3d):
+    userId=10234
+    pkg=Package{9f8e7d6 com.example.demo}
+    codePath=/data/app/~~xyz==/com.example.demo-abc==
+    versionCode=1 minSdk=21 targetSdk=30
+    User 0: ceDataInode=1234 deviceProtectedDataInode=0 installed=true hidden=false suspended=false distractionFlags=0 stopped=false notLaunched=false enabled=0 instant=false virtual=false
+      gids=[3003]
+      runtime permissions:
+        android.permission.INTERNET: granted=true, flags=[ ]
+      disabledComponents:
+        com.example.demo.SyncService
+        com.example.demo.BootReceiver
+        .RelativeSpelling
+        com.example.demo/com.example.demo.SlashSpelling
+      enabledComponents:
+        com.example.demo.OddlyRelative
+    User 10: ceDataInode=5678 installed=false hidden=false stopped=true notLaunched=false enabled=0
+      disabledComponents:
+        com.example.demo.MainActivity
+
+Hidden system packages:
+  Package [com.example.demo] (ffffff0):
+    User 0: ceDataInode=9 installed=true hidden=false stopped=false notLaunched=false enabled=2 instant=false virtual=false
+      disabledComponents:
+        com.example.demo.DataProvider
+
+Shared users:
+  SharedUser [android.uid.system] (1):

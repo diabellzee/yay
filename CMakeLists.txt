@@ -127,8 +127,11 @@ add_executable(yay_net
 # use for, and it's invoked interactively/lazily rather than on every boot.
 add_executable(yay_inspect
     src/main_inspect.cpp
-    src/zip_reader.cpp
     src/axml_parser.cpp
+    src/zip_reader.cpp
+    src/package_state.cpp
+    src/appops_state.cpp
+    src/trackers.cpp
     src/logger.cpp
     src/exec_util.cpp
 )

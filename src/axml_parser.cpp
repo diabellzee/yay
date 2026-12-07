@@ -1,9 +1,11 @@
 #include "axml_parser.h"
 #include "logger.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <optional>
+#include <string_view>
 
 namespace axml {
 
@@ -12,15 +14,20 @@ namespace {
 // ─── AXML chunk types (ResourceTypes.h in AOSP frameworks/base) ─────────
 constexpr uint16_t kResStringPoolType        = 0x0001;
 constexpr uint16_t kResXmlType                = 0x0003;
-constexpr uint16_t kResXmlStartNamespaceType  = 0x0100;
-constexpr uint16_t kResXmlEndNamespaceType    = 0x0101;
 constexpr uint16_t kResXmlStartElementType    = 0x0102;
 constexpr uint16_t kResXmlEndElementType      = 0x0103;
-constexpr uint16_t kResXmlCdataType           = 0x0104;
-constexpr uint16_t kResXmlResourceMapType     = 0x0180;
 
 // Compiled attribute value type tags (Res_value::dataType).
+constexpr uint8_t kTypeReference  = 0x01;
+constexpr uint8_t kTypeAttribute  = 0x02;
+constexpr uint8_t kTypeString     = 0x03;
+constexpr uint8_t kTypeIntDec     = 0x10;
+constexpr uint8_t kTypeIntHex     = 0x11;
 constexpr uint8_t kTypeIntBoolean = 0x12;
+
+constexpr std::string_view kAndroidNs = "http://schemas.android.com/apk/res/android";
+constexpr size_t kMaxActions = 12;
+constexpr size_t kMaxCategories = 8;
 
 #pragma pack(push, 1)
 struct ChunkHeader {
@@ -42,11 +49,15 @@ struct XmlNodeHeader {
     uint32_t comment;
 };
 
+// ResXMLTree_attrExt. NOTE: attributeStart is a uint16 — declaring it uint32
+// shifts every following field by two bytes, which made attribute_count read
+// as 0 for EVERY element, so no attribute (not even android:name) was ever
+// parsed and the component list was always empty.
 struct XmlStartElement {
     uint32_t ns;
     uint32_t name;
-    uint32_t attribute_start;  // "attributeStart" (offset to attrs, always 0x14)
-    uint16_t attribute_size;
+    uint16_t attribute_start;  // offset from the start of this struct to the first attribute (0x14)
+    uint16_t attribute_size;   // stride between attributes (0x14)
     uint16_t attribute_count;
     uint16_t id_index;
     uint16_t class_index;
@@ -127,6 +138,17 @@ std::optional<std::vector<std::string>> parse_string_pool(
         return std::nullopt;
     }
 
+    // The offsets table must fit inside this chunk. string_count comes straight
+    // from the file: trusting it let a damaged or hostile manifest request a
+    // multi-gigabyte allocation, and this function is noexcept, so that was a
+    // std::terminate instead of a clean "unreadable".
+    const size_t chunk_end_pos = chunk_start + header.size;
+    if (cur.pos() > chunk_end_pos ||
+        static_cast<size_t>(sph.string_count) > (chunk_end_pos - cur.pos()) / sizeof(uint32_t)) {
+        Logger::warn("axml: string pool larger than its chunk");
+        return std::nullopt;
+    }
+
     std::vector<uint32_t> offsets(sph.string_count);
     for (auto& off : offsets) {
         if (!cur.read(&off)) return std::nullopt;
@@ -179,7 +201,7 @@ std::optional<std::vector<std::string>> parse_string_pool(
                 len = ((static_cast<size_t>(lo) & 0x7fff) << 16) | hi;
                 idx = 4;
             }
-            if (idx + len * 2 > avail) return std::nullopt;
+            if (len > (avail - idx) / 2) return std::nullopt;   // no len*2 overflow on 32-bit
 
             // Naive UTF-16LE -> UTF-8 (manifest strings are always plain
             // ASCII/BMP identifiers and short human text — no need for a
@@ -219,169 +241,232 @@ bool is_component_tag(std::string_view tag, ComponentType* out) noexcept
 }
 
 // Resolves a manifest android:name value against the package, matching
-// PackageManager's own resolution: a name starting with "." is appended
-// to the package; a name with no "." at all is *also* treated as
-// relative (rare in practice, but valid per the manifest schema).
+// PackageManager's own resolution: a name starting with "." is appended to the
+// package; a name with no "." at all is also treated as relative.
 [[nodiscard]]
-std::string resolve_component_name(std::string_view pkg, std::string_view name) noexcept
+std::string resolve_component_name(std::string_view pkg, std::string_view name)
 {
-    if (name.empty()) return std::string(name);
-    if (name.front() == '.') {
-        return std::string(pkg) + std::string(name);
-    }
-    if (name.find('.') == std::string_view::npos) {
-        return std::string(pkg) + "." + std::string(name);
-    }
+    if (name.empty()) return {};
+    if (name.front() == '.') return std::string(pkg) + std::string(name);
+    if (name.find('.') == std::string_view::npos) return std::string(pkg) + "." + std::string(name);
     return std::string(name);
+}
+
+void add_unique(std::vector<std::string>& v, std::string value, size_t cap)
+{
+    if (value.empty() || v.size() >= cap) return;
+    if (std::find(v.begin(), v.end(), value) == v.end()) v.push_back(std::move(value));
+}
+
+// One decoded attribute: which attribute, and its value in every form we need.
+struct Attr {
+    std::string name;
+    bool android_ns = false;     // in the android: namespace
+    bool is_reference = false;   // @bool/..., ?attr/... — real value lives in resources.arsc
+    std::optional<std::string> str;
+    std::optional<bool> boolean;
+    std::optional<int64_t> integer;
+};
+
+[[nodiscard]]
+Attr decode_attr(const XmlAttribute& a, const std::vector<std::string>& strings)
+{
+    Attr out;
+    if (a.name < strings.size()) out.name = strings[a.name];
+    out.android_ns = a.ns != kNoValue && a.ns < strings.size() && strings[a.ns] == kAndroidNs;
+
+    switch (a.value_data_type) {
+        case kTypeReference:
+        case kTypeAttribute:
+            out.is_reference = true;
+            return out;
+        case kTypeString:
+            if (a.value_data < strings.size()) out.str = strings[a.value_data];
+            break;
+        case kTypeIntBoolean:
+            out.boolean = a.value_data != 0;
+            break;
+        case kTypeIntDec:
+        case kTypeIntHex:
+            out.integer = static_cast<int32_t>(a.value_data);
+            break;
+        default:
+            break;
+    }
+    // Un-typed (aapt1) manifests keep the literal text in raw_value.
+    if (!out.str && a.raw_value != kNoValue && a.raw_value < strings.size()) {
+        out.str = strings[a.raw_value];
+        if (!out.boolean) {
+            if (*out.str == "true") out.boolean = true;
+            else if (*out.str == "false") out.boolean = false;
+        }
+    }
+    return out;
 }
 
 } // namespace
 
+Manifest parse_manifest(std::string_view axml_bytes) noexcept
+{
+    Manifest manifest;
+    try {
+        Cursor cur(axml_bytes);
+
+        ChunkHeader root{};
+        if (!cur.read(&root) || root.type != kResXmlType) {
+            Logger::warn("axml: not a binary XML file (bad root chunk)");
+            return manifest;
+        }
+
+        std::vector<std::string> strings;
+        int depth = 0;
+        int application_depth = -1;   // depth of <application>, -1 = not seen
+        int min_sdk = 0;
+        int target_sdk = 0;
+
+        // The component being read; it is only COMPLETE at its end tag,
+        // because its <intent-filter> children come after its own attributes.
+        std::optional<Component> comp;
+        int comp_depth = -1;
+        int filter_depth = -1;        // depth of the current <intent-filter>, -1 = none
+        bool filter_main = false;
+        bool filter_launcher = false;
+
+        const size_t limit = std::min<size_t>(root.size, axml_bytes.size());
+        while (cur.pos() + sizeof(ChunkHeader) <= limit) {
+            const size_t chunk_start = cur.pos();
+            ChunkHeader ch{};
+            if (!cur.read(&ch)) break;
+            if (ch.size < sizeof(ChunkHeader)) break;
+            const size_t chunk_end = chunk_start + ch.size;
+            if (chunk_end > axml_bytes.size()) break;
+
+            if (ch.type == kResStringPoolType) {
+                cur.seek(chunk_start + sizeof(ChunkHeader));
+                auto pool = parse_string_pool(cur, chunk_start, ch);
+                if (!pool) return manifest;
+                strings = std::move(*pool);
+            } else if (ch.type == kResXmlStartElementType) {
+                XmlNodeHeader node{};
+                const size_t ext_pos = cur.pos() + sizeof(node);
+                if (!cur.read(&node)) break;
+                XmlStartElement el{};
+                if (!cur.read(&el)) break;
+                ++depth;
+                if (el.name >= strings.size()) { cur.seek(chunk_end); continue; }
+                const std::string& tag = strings[el.name];
+
+                // Attributes live at ext + attribute_start, `attribute_size` apart.
+                std::vector<Attr> attrs;
+                const size_t stride = std::max<size_t>(el.attribute_size, sizeof(XmlAttribute));
+                const size_t first = ext_pos + el.attribute_start;
+                attrs.reserve(el.attribute_count);
+                for (uint16_t i = 0; i < el.attribute_count; ++i) {
+                    const size_t at = first + static_cast<size_t>(i) * stride;
+                    if (at + sizeof(XmlAttribute) > chunk_end) break;
+                    Cursor ac(axml_bytes);
+                    ac.seek(at);
+                    XmlAttribute xa{};
+                    if (!ac.read(&xa)) break;
+                    attrs.push_back(decode_attr(xa, strings));
+                }
+                const auto find = [&](std::string_view n, bool need_android = true) -> const Attr* {
+                    for (const auto& a : attrs) {
+                        if (a.name == n && (!need_android || a.android_ns)) return &a;
+                    }
+                    return nullptr;
+                };
+
+                if (tag == "manifest" && depth == 1) {
+                    if (const Attr* a = find("package", false); a && a->str) manifest.package = *a->str;
+                } else if (tag == "uses-sdk") {
+                    if (const Attr* a = find("minSdkVersion"); a && a->integer) min_sdk = static_cast<int>(*a->integer);
+                    if (const Attr* a = find("targetSdkVersion")) {
+                        if (a->integer) target_sdk = static_cast<int>(*a->integer);
+                        else if (a->str) target_sdk = 99;   // a preview codename ("S", "Tiramisu"): newer than any cut-off we use
+                    }
+                } else if (tag == "application" && application_depth < 0) {
+                    application_depth = depth;
+                } else if (application_depth >= 0 && !comp && depth == application_depth + 1) {
+                    ComponentType type{};
+                    if (is_component_tag(tag, &type)) {
+                        Component c;
+                        c.type = type;
+                        if (const Attr* a = find("name"); a && a->str) c.name = resolve_component_name(manifest.package, *a->str);
+                        if (const Attr* a = find("exported")) {
+                            if (a->boolean) { c.exported = *a->boolean; c.exported_explicit = true; }
+                        }
+                        if (const Attr* a = find("enabled")) {
+                            if (a->boolean) c.enabled = *a->boolean;
+                            else if (a->is_reference) c.enabled_is_resource = true;
+                        }
+                        if (const Attr* a = find("permission"); a && a->str) c.permission = *a->str;
+                        if (const Attr* a = find("process"); a && a->str) c.process = *a->str;
+                        if (const Attr* a = find("authorities"); a && a->str) c.authorities = *a->str;
+                        comp = std::move(c);
+                        comp_depth = depth;
+                    }
+                } else if (comp && tag == "intent-filter" && depth == comp_depth + 1) {
+                    comp->has_intent_filter = true;
+                    filter_depth = depth;
+                    filter_main = false;
+                    filter_launcher = false;
+                } else if (comp && filter_depth >= 0 && depth == filter_depth + 1) {
+                    if (const Attr* a = find("name"); a && a->str) {
+                        if (tag == "action") {
+                            add_unique(comp->actions, *a->str, kMaxActions);
+                            if (*a->str == "android.intent.action.MAIN") filter_main = true;
+                        } else if (tag == "category") {
+                            add_unique(comp->categories, *a->str, kMaxCategories);
+                            if (*a->str == "android.intent.category.LAUNCHER" ||
+                                *a->str == "android.intent.category.LEANBACK_LAUNCHER") {
+                                filter_launcher = true;
+                            }
+                        }
+                    }
+                }
+            } else if (ch.type == kResXmlEndElementType) {
+                if (filter_depth >= 0 && depth == filter_depth) {
+                    if (comp && filter_main && filter_launcher) comp->launcher = true;
+                    filter_depth = -1;
+                }
+                if (comp && depth == comp_depth) {
+                    // Finalize: an unset android:exported is NOT "false". By platform
+                    // rules it defaults to true for activities/services/receivers that
+                    // declare an intent filter, and for providers on targetSdk < 17.
+                    if (!comp->exported_explicit) {
+                        // Providers are resolved after the loop, once <uses-sdk> is known.
+                        comp->exported = comp->type != ComponentType::Provider && comp->has_intent_filter;
+                    }
+                    manifest.components.push_back(std::move(*comp));
+                    comp.reset();
+                    comp_depth = -1;
+                }
+                --depth;
+            }
+
+            cur.seek(chunk_end);
+        }
+
+        // Missing <uses-sdk>/targetSdkVersion means the platform default of 1;
+        // only minSdkVersion given means target == min.
+        manifest.target_sdk = target_sdk > 0 ? target_sdk : (min_sdk > 0 ? min_sdk : 1);
+        for (auto& c : manifest.components) {
+            if (c.type == ComponentType::Provider && !c.exported_explicit) {
+                c.exported = manifest.target_sdk < 17;
+            }
+        }
+        manifest.ok = !strings.empty();
+    } catch (...) {
+        manifest.components.clear();
+        manifest.ok = false;
+    }
+    return manifest;
+}
+
 std::vector<Component> parse_manifest_components(std::string_view axml_bytes) noexcept
 {
-    std::vector<Component> result;
-
-    Cursor cur(axml_bytes);
-
-    ChunkHeader root{};
-    if (!cur.read(&root) || root.type != kResXmlType) {
-        Logger::warn("axml: not a binary XML file (bad root chunk)");
-        return {};
-    }
-
-    std::vector<std::string> strings;
-    std::string package_name;
-    std::string current_tag;
-    // Tracks whether we're inside <application> — component tags outside
-    // it (e.g. inside <queries>, which also nests component-like child
-    // names in some schemas — not currently, but defensively) are ignored.
-    int application_depth = -1; // -1 = not yet seen
-    int depth = 0;
-
-    std::optional<Component> pending;
-    bool in_manifest_root = false;
-
-    while (cur.pos() < root.size) {
-        size_t chunk_start = cur.pos();
-        ChunkHeader ch{};
-        if (!cur.read(&ch)) break;
-        cur.seek(chunk_start); // rewind so each case re-reads the header
-
-        switch (ch.type) {
-        case kResStringPoolType: {
-            cur.seek(chunk_start + sizeof(ChunkHeader));
-            auto pool = parse_string_pool(cur, chunk_start, ch);
-            if (!pool) return {};
-            strings = std::move(*pool);
-            cur.seek(chunk_start + ch.size);
-            break;
-        }
-        case kResXmlResourceMapType:
-        case kResXmlStartNamespaceType:
-        case kResXmlEndNamespaceType:
-        case kResXmlCdataType:
-            // Not needed for component extraction — every attribute we
-            // care about (name/exported/enabled) is a plain string or
-            // inline boolean, never a namespaced/resource-mapped value in
-            // real-world manifests.
-            cur.seek(chunk_start + ch.size);
-            break;
-
-        case kResXmlStartElementType: {
-            cur.seek(chunk_start + sizeof(ChunkHeader));
-            XmlNodeHeader node{};
-            if (!cur.read(&node)) return {};
-            XmlStartElement el{};
-            if (!cur.read(&el)) return {};
-
-            if (el.name >= strings.size()) return {};
-            std::string tag = strings[el.name];
-            ++depth;
-
-            if (tag == "manifest") {
-                in_manifest_root = true;
-            }
-            if (tag == "application" && application_depth < 0) {
-                application_depth = depth;
-            }
-
-            ComponentType ctype{};
-            bool is_component = in_manifest_root
-                && application_depth >= 0
-                && depth == application_depth + 1
-                && is_component_tag(tag, &ctype);
-
-            std::optional<std::string> name_attr;
-            std::optional<bool> exported_attr;
-            std::optional<bool> enabled_attr;
-
-            for (uint16_t i = 0; i < el.attribute_count; ++i) {
-                XmlAttribute attr{};
-                if (!cur.read(&attr)) return {};
-
-                if (attr.name >= strings.size()) continue;
-                const std::string& attr_name = strings[attr.name];
-
-                std::optional<std::string> str_val;
-                if (attr.raw_value != kNoValue) {
-                    if (attr.raw_value >= strings.size()) continue;
-                    str_val = strings[attr.raw_value];
-                }
-
-                if (tag == "manifest" && attr_name == "package" && str_val) {
-                    package_name = *str_val;
-                } else if (is_component && attr_name == "name") {
-                    if (str_val) name_attr = *str_val;
-                } else if (is_component && attr_name == "exported") {
-                    if (str_val) {
-                        exported_attr = (*str_val == "true");
-                    } else if (attr.value_data_type == kTypeIntBoolean) {
-                        exported_attr = (attr.value_data != 0);
-                    }
-                } else if (is_component && attr_name == "enabled") {
-                    if (str_val) {
-                        enabled_attr = (*str_val == "true");
-                    } else if (attr.value_data_type == kTypeIntBoolean) {
-                        enabled_attr = (attr.value_data != 0);
-                    }
-                }
-            }
-
-            if (is_component && name_attr && !name_attr->empty()) {
-                Component c;
-                c.type = ctype;
-                c.name = resolve_component_name(package_name, *name_attr);
-                c.exported_explicit = exported_attr.has_value();
-                c.exported = exported_attr.value_or(false);
-                c.enabled = enabled_attr.value_or(true);
-                result.push_back(std::move(c));
-            }
-
-            cur.seek(chunk_start + ch.size);
-            break;
-        }
-
-        case kResXmlEndElementType: {
-            --depth;
-            if (application_depth >= 0 && depth < application_depth) {
-                application_depth = -1; // left <application>
-            }
-            cur.seek(chunk_start + ch.size);
-            break;
-        }
-
-        default:
-            // Unknown chunk type inside the XML chunk stream — skip by
-            // declared size rather than fail outright; forward
-            // compatibility with chunk types we don't need.
-            cur.seek(chunk_start + ch.size);
-            break;
-        }
-
-        if (ch.size == 0) break; // guard against an infinite loop on garbage
-    }
-
-    return result;
+    return parse_manifest(axml_bytes).components;
 }
 
 } // namespace axml

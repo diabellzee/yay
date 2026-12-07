@@ -75,12 +75,6 @@
               No components found
             </div>
           </div>
-          <!-- FAB -->
-          <button @click="openAddComponent"
-            class="fixed bottom-24 right-5 w-14 h-14 bg-primary rounded-2xl flex items-center justify-center
-                   text-on-primary shadow-lg active:opacity-80 transition-opacity z-10">
-            <PlusIcon />
-          </button>
         </template>
 
         <!-- Appops tab -->
@@ -104,104 +98,41 @@
               No appops overrides
             </div>
           </div>
-          <button @click="openAddAppop"
-            class="fixed bottom-24 right-5 w-14 h-14 bg-primary rounded-2xl flex items-center justify-center
-                   text-on-primary shadow-lg active:opacity-80 transition-opacity z-10">
-            <PlusIcon />
-          </button>
         </template>
       </div>
     </div>
 
-    <!-- Add Component modal -->
-    <Modal :show="addCompModal" title="Add component rule" @close="addCompModal = false">
-      <div class="px-4 py-2 space-y-3">
-        <InputField v-model="newComp.package"   label="Package"   placeholder="com.example.app" />
-        <button @click="openComponentPicker" :disabled="!isValidIdentifier(newComp.package)"
-          class="w-full py-2 rounded-xl text-sm font-medium border border-outline-variant
-                 text-on-surface-variant disabled:opacity-40 active:bg-on-surface/5 transition-colors
-                 flex items-center justify-center gap-1.5">
-          <SearchIcon class="w-4 h-4" />
-          Browse components…
-        </button>
-        <InputField v-model="newComp.component" label="Component" placeholder="com.example.app.SomeService" />
-        <InputField v-model="newComp.note"      label="Note (optional)" placeholder="" />
-        <p v-if="newComp.package && !isValidIdentifier(newComp.package)" class="text-[11px] text-error">
-          ⚠ Package must be letters/digits/. _ $ only, no leading/trailing dot or "..".
+    <!-- Add: choose an app, then browse its components / app-ops by category -->
+    <button @click="openAdd" aria-label="Add rule"
+      style="bottom: calc(var(--nav-height, 64px) + 16px)"
+      class="fixed right-5 w-14 h-14 bg-primary rounded-2xl flex items-center justify-center
+             text-on-primary shadow-lg active:opacity-80 transition-opacity z-10">
+      <PlusIcon />
+    </button>
+
+    <AppPicker :show="pickerOpen" mode="pick" title="Choose an app"
+      description="Next you pick what to disable or override." allow-manual
+      @pick="onPick" @manual="openManual" @close="pickerOpen = false" />
+
+    <Modal :show="manualOpen" title="Open by package name" @close="manualOpen = false">
+      <div class="px-4 py-2 space-y-2">
+        <InputField v-model="manualPkg" label="Package" placeholder="com.example.app" />
+        <p v-if="manualPkg && !isValidPackageName(manualPkg)" class="text-[11px] text-error">
+          Not a valid Android package name (e.g. com.example.app)
         </p>
-        <p v-if="newComp.component && !isValidIdentifier(newComp.component)" class="text-[11px] text-error">
-          ⚠ Component must be letters/digits/. _ $ only, no leading/trailing dot or "..".
-        </p>
-        <div class="flex gap-2">
-          <button @click="newComp.action = 'disable'"
-            class="flex-1 py-2 rounded-xl text-sm font-medium border transition-colors"
-            :class="newComp.action === 'disable'
-              ? 'bg-error/15 border-error text-error'
-              : 'border-outline-variant text-on-surface-variant'">disable</button>
-          <button @click="newComp.action = 'enable'"
-            class="flex-1 py-2 rounded-xl text-sm font-medium border transition-colors"
-            :class="newComp.action === 'enable'
-              ? 'bg-primary/15 border-primary text-primary'
-              : 'border-outline-variant text-on-surface-variant'">enable</button>
-        </div>
       </div>
       <template #actions>
-        <button @click="addCompModal = false" class="px-4 py-2 text-sm font-medium text-on-surface-variant">Cancel</button>
-        <button @click="confirmAddComp"
-          :disabled="!isValidIdentifier(newComp.package) || !isValidIdentifier(newComp.component)"
-          class="px-4 py-2 text-sm font-medium text-primary disabled:opacity-40">Add</button>
+        <button @click="manualOpen = false" class="px-4 py-2 text-sm font-medium text-on-surface-variant">Cancel</button>
+        <button @click="confirmManual" :disabled="!isValidPackageName(manualPkg)"
+          class="px-4 py-2 text-sm font-medium text-primary disabled:opacity-40">Open</button>
       </template>
     </Modal>
 
-    <ComponentPicker
-      :show="componentPickerOpen"
-      :initial-package="newComp.package"
-      @close="componentPickerOpen = false"
-      @pick="pickComponent"
-    />
+    <AppInspectSheet :show="inspectOpen" :pkg="target.pkg" :label="target.label"
+      :initial-tab="tab === 'appops' ? 'appops' : 'receiver'"
+      :existing-components="existingComponents" :existing-appops="existingAppops"
+      @add="onAdd" @close="inspectOpen = false" />
 
-    <!-- Add Appop modal -->
-    <Modal :show="addAppopModal" title="Add appops override" @close="addAppopModal = false">
-      <div class="px-4 py-2 space-y-3">
-        <InputField v-model="newAppop.package" label="Package" placeholder="com.example.app" />
-        <button @click="openAppopPicker"
-          class="w-full py-2 rounded-xl text-sm font-medium border border-outline-variant
-                 text-on-surface-variant active:bg-on-surface/5 transition-colors
-                 flex items-center justify-center gap-1.5">
-          <SearchIcon class="w-4 h-4" />
-          Browse appops…
-        </button>
-        <InputField v-model="newAppop.op"      label="Op (integer or name)" placeholder="40" />
-        <InputField v-model="newAppop.note"    label="Note (optional)" placeholder="op 40 = GET_USAGE_STATS" />
-        <p v-if="newAppop.package && !isValidIdentifier(newAppop.package)" class="text-[11px] text-error">
-          ⚠ Package must be letters/digits/. _ $ only, no leading/trailing dot or "..".
-        </p>
-        <p v-if="newAppop.op && !isValidOp(newAppop.op)" class="text-[11px] text-error">
-          ⚠ Op must be a non-negative integer, or a name using letters/digits/. _ $ : only (e.g. android:coarse_location).
-        </p>
-        <div class="grid grid-cols-2 gap-2">
-          <button v-for="m in ['ignore','deny','allow','default']" :key="m"
-            @click="newAppop.mode = m"
-            class="py-2 rounded-xl text-sm font-medium border transition-colors"
-            :class="newAppop.mode === m
-              ? 'bg-primary/15 border-primary text-primary'
-              : 'border-outline-variant text-on-surface-variant'">{{ m }}</button>
-        </div>
-      </div>
-      <template #actions>
-        <button @click="addAppopModal = false" class="px-4 py-2 text-sm font-medium text-on-surface-variant">Cancel</button>
-        <button @click="confirmAddAppop"
-          :disabled="!isValidIdentifier(newAppop.package) || !isValidOp(newAppop.op)"
-          class="px-4 py-2 text-sm font-medium text-primary disabled:opacity-40">Add</button>
-      </template>
-    </Modal>
-
-    <AppopPicker
-      :show="appopPickerOpen"
-      :initial-package="newAppop.package"
-      @close="appopPickerOpen = false"
-      @pick="pickAppop"
-    />
 
     <!-- Dry-run modal -->
     <Modal :show="dryRunModal" title="Dry-run preview" @close="dryRunModal = false">
@@ -221,6 +152,7 @@
 <script setup>
 import { ref, computed, onMounted } from 'vue'
 import { stableKey } from '@/helpers/stableKey'
+import { isValidPackageName } from '@/helpers/bridge'
 import { useRulesStore } from '@/stores/rules'
 import ToggleSwitch   from '@/components/ui/ToggleSwitch.vue'
 import Modal          from '@/components/ui/Modal.vue'
@@ -234,22 +166,22 @@ import TrashIcon      from '@/components/icons/Trash.vue'
 import EyeIcon        from '@/components/icons/Eye.vue'
 import PlayIcon       from '@/components/icons/Play.vue'
 import InputField     from '@/components/ui/InputField.vue'
-import ComponentPicker from '@/components/ui/ComponentPicker.vue'
-import AppopPicker     from '@/components/ui/AppopPicker.vue'
+import AppPicker      from '@/components/ui/AppPicker.vue'
+import AppInspectSheet from '@/components/ui/AppInspectSheet.vue'
 
 const store        = useRulesStore()
 const tab          = ref('components')
 const toast        = ref('')
-const addCompModal   = ref(false)
-const addAppopModal  = ref(false)
 const dryRunModal    = ref(false)
 const dryRunLoading  = ref(false)
 const dryRunOutput   = ref('')
-const componentPickerOpen = ref(false)
-const appopPickerOpen     = ref(false)
 
-const newComp  = ref({ package: '', component: '', action: 'disable', note: '' })
-const newAppop = ref({ package: '', op: '', mode: 'ignore', note: '' })
+// Add flow: app picker -> (optional manual package) -> inspect sheet
+const pickerOpen  = ref(false)
+const manualOpen  = ref(false)
+const inspectOpen = ref(false)
+const manualPkg   = ref('')
+const target      = ref({ pkg: '', label: '' })
 
 const tabs = [
   { key: 'components', label: 'Components', count: computed(() => store.components.length) },
@@ -260,29 +192,12 @@ const shortName = (s) => s.split('.').slice(-2).join('.')
 
 // Mirrors rules_engine.cpp's looks_like_valid_identifier(): letters, digits,
 // '.', '_', '$' only; no leading/trailing '.'; no "..". Anything else is
-// silently dropped by the backend, so we surface it before that happens.
+// silently dropped by the backend, so entries are checked before they are added.
 function isValidIdentifier(s) {
   if (!s) return false
   if (!/^[A-Za-z0-9._$]+$/.test(s)) return false
   if (s.startsWith('.') || s.endsWith('.')) return false
   if (s.includes('..')) return false
-  return true
-}
-
-// Mirrors rules_engine.cpp's apply_appops(): op is valid if it's a
-// non-negative integer, or a string passing looks_like_valid_op_name
-// (letters/digits/. _ $ : — colon allowed here specifically because every
-// real AppOpsManager OPSTR_* constant is namespaced, e.g.
-// "android:coarse_location"; this is intentionally more permissive than
-// isValidIdentifier, which package/component fields still use).
-function isValidOp(op) {
-  const s = String(op ?? '').trim()
-  if (!s) return false
-  if (/^\d+$/.test(s)) return true
-  if (!/^[A-Za-z0-9._$:]+$/.test(s)) return false
-  if (s.startsWith('.') || s.endsWith('.')) return false
-  if (s.startsWith(':') || s.endsWith(':')) return false
-  if (s.includes('..') || s.includes('::')) return false
   return true
 }
 
@@ -298,41 +213,55 @@ async function saveAndApply() {
   showToast(errno === 0 ? 'Rules applied ✓' : `Error: ${stderr}`)
 }
 
-function openAddComponent() {
-  newComp.value = { package: '', component: '', action: 'disable', note: '' }
-  addCompModal.value = true
-}
-function confirmAddComp() {
-  if (!isValidIdentifier(newComp.value.package) || !isValidIdentifier(newComp.value.component)) return
-  store.addComponent(newComp.value)
-  addCompModal.value = false
+// What this package already has, so the sheet can mark those rows "In rules".
+const existingComponents = computed(
+  () => new Set(store.components.filter((c) => c.package === target.value.pkg).map((c) => c.component)),
+)
+const existingAppops = computed(
+  () => new Set(store.appops.filter((a) => a.package === target.value.pkg).map((a) => String(a.op))),
+)
+
+function openAdd() {
+  pickerOpen.value = true
 }
 
-function openAddAppop() {
-  newAppop.value = { package: '', op: '', mode: 'ignore', note: '' }
-  addAppopModal.value = true
-}
-function confirmAddAppop() {
-  if (!isValidIdentifier(newAppop.value.package) || !isValidOp(newAppop.value.op)) return
-  store.addAppop(newAppop.value)
-  addAppopModal.value = false
+function onPick(pkg, label) {
+  pickerOpen.value = false
+  manualOpen.value = false
+  target.value = { pkg, label: label && label !== pkg ? label : '' }
+  inspectOpen.value = true
 }
 
-function openComponentPicker() {
-  componentPickerOpen.value = true
-}
-function pickComponent(c) {
-  newComp.value.component = c.name
-  componentPickerOpen.value = false
+function openManual() {
+  pickerOpen.value = false
+  manualPkg.value = ''
+  manualOpen.value = true
 }
 
-function openAppopPicker() {
-  appopPickerOpen.value = true
+function confirmManual() {
+  const pkg = manualPkg.value.trim()
+  if (isValidPackageName(pkg)) onPick(pkg, '')
 }
-function pickAppop(op) {
-  newAppop.value.op = op.op
-  if (!newAppop.value.note) newAppop.value.note = op.label
-  appopPickerOpen.value = false
+
+function onAdd({ components, appops }) {
+  let added = 0
+  let skipped = 0
+  for (const c of components) {
+    if (!isValidIdentifier(c.package) || !isValidIdentifier(c.component)) { skipped++; continue }
+    store.addComponent(c) ? added++ : skipped++
+  }
+  for (const o of appops) {
+    store.addAppop(o) ? added++ : skipped++
+  }
+  inspectOpen.value = false
+  // The tab that just received entries is the one worth looking at.
+  if (appops.length && !components.length) tab.value = 'appops'
+  else if (components.length) tab.value = 'components'
+  showToast(
+    added ? `Added ${added} rule${added === 1 ? '' : 's'}${skipped ? ` · ${skipped} skipped` : ''} — Apply to activate`
+          : skipped ? 'Nothing added (already in rules, or unsupported name)' : 'Nothing selected',
+    3200,
+  )
 }
 
 async function showDryRun() {

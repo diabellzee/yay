@@ -16,6 +16,10 @@ async function waitFor(fn, timeout = 4000) {
   }
 }
 const warnings = []
+// Modals are fixed overlays; the last one in the DOM is the one on top.
+const topModal = () => [...document.querySelectorAll('.fixed.inset-0')].filter((e) => e.className.includes('z-[100]')).at(-1)
+const within = (sel) => topModal()?.querySelector(sel)
+const withinAll = (sel) => [...(topModal()?.querySelectorAll(sel) ?? [])]
 
 beforeAll(() => {
   globalThis.ResizeObserver = class { observe() {} disconnect() {} }
@@ -33,7 +37,8 @@ describe('whole app, every tab', () => {
     const { default: router } = await import('@/router')
     const { default: App } = await import('@/App.vue')
     router.push('/'); await router.isReady()
-    const w = mount(App, { global: { plugins: [createPinia(), router] }, attachTo: document.body })
+    const pinia = createPinia()
+    const w = mount(App, { global: { plugins: [pinia, router] }, attachTo: document.body })
 
     // Home: version injected from module.prop (mocked define = 9.9.9), data arrived
     await waitFor(() => {
@@ -56,6 +61,50 @@ describe('whole app, every tab', () => {
 
     // Rules rows use identity keys + lazy rows, and toggling one flips real state
     expect(document.querySelectorAll('.lazy-row').length).toBeGreaterThan(0)
+
+    // Edge-to-edge: the page must start BELOW the status bar and clear the gesture bar
+    const appStyle = document.querySelector('#app').getAttribute('style')
+    expect(appStyle).toContain('padding-top: var(--inset-top)')
+    expect(document.querySelector('nav').getAttribute('style')).toContain('padding-bottom: var(--inset-bottom)')
+
+    // Rules: + -> app picker -> categories of that app -> rules
+    const { useRulesStore } = await import('@/stores/rules')
+    const rules = useRulesStore(pinia)
+    await waitFor(() => expect(document.querySelector('button[aria-label="Add rule"]')).not.toBeNull())
+    const before = rules.components.length
+    document.querySelector('button[aria-label="Add rule"]').click()
+    await waitFor(() => expect(document.body.textContent).toContain('Choose an app'))
+    const appRow = await waitFor(() => {
+      const r = withinAll('.lazy-row').find((x) => x.textContent.includes('com.mobile.legends'))
+      expect(r).toBeTruthy(); return r
+    })
+    appRow.click()
+    await waitFor(() => expect(within('[role=tab]')).not.toBeNull())
+    await waitFor(() => expect(withinAll('.lazy-row').length).toBeGreaterThan(0))
+    expect(topModal().textContent).toContain('Receivers')
+    const firstRow = within('.lazy-row input[type=checkbox]')
+    firstRow.checked = true; firstRow.dispatchEvent(new Event('change'))
+    await flushPromises()
+    withinAll('button').find((b) => b.textContent.trim() === 'Add 1').click()
+    await waitFor(() => expect(rules.components.length).toBe(before + 1))
+    expect(rules.components.at(-1).package).toBe('com.mobile.legends')
+    expect(rules.components.at(-1).action).toBe('disable')
+
+    // Games: + -> app picker -> the usual form, already filled in
+    await router.push('/games')
+    await waitFor(() => expect(document.querySelectorAll('main .page').length).toBe(1))
+    const gamesBtn = await waitFor(() => { const b = document.querySelector('button[aria-label="Add game"]'); expect(b).not.toBeNull(); return b })
+    gamesBtn.click()
+    await waitFor(() => expect(document.body.textContent).toContain('Choose a game'))
+    const gRow = await waitFor(() => { const r = withinAll('.lazy-row').find((x) => x.textContent.includes('com.whatsapp')); expect(r).toBeTruthy(); return r })
+    gRow.click()
+    await waitFor(() => expect(topModal()?.textContent).toContain('com.whatsapp'))
+    const { useGamesStore } = await import('@/stores/games')
+    const games = useGamesStore(pinia)
+    const gBefore = games.games.length
+    withinAll('button').find((b) => b.textContent.trim() === 'Add').click()
+    await waitFor(() => expect(games.games.length).toBe(gBefore + 1))
+    expect(games.games.at(-1).package).toBe('com.whatsapp')
 
     // Network tab: Private DNS lives here now, engine off by default
     await router.push('/net')

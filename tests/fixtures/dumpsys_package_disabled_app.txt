@@ -1,0 +1,4 @@
+Packages:
+  Package [com.example.demo] (a1b2c3d):
+    User 0: ceDataInode=1234 installed=true hidden=false stopped=false notLaunched=false enabled=3 instant=false virtual=false
+      gids=[3003]

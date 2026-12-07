@@ -1,4 +1,4 @@
-# yay v1.5.1
+# yay v1.6
 
 Personal Android system tweaks as a Magisk module.  
 **ARM64 only. Android 11 (API 30) minimum, optimized for Android 12+ (API 31).**
@@ -480,6 +480,71 @@ yay_net --selftest   # does this ROM emit the events Smart Auto needs?
 
 ---
 
+## Adding rules: the app inspector (`yay_inspect`)
+
+Rules and Games are added by **picking an app**, not by typing package names.
+
+- **Rules → +** opens the app browser (launcher icons, search, user/system tabs).
+  Tapping an app opens its inspector with one list per category — **Activities,
+  Services, Receivers, Providers, App ops** — each with search and filters
+  (*Ads & trackers*, *Exported*, *Disabled now* / *Changed*). Switch on whatever
+  you want, choose **Disable / Enable** (components) or a **mode** (app ops),
+  and **Add**. Rows already in your rules are marked *In rules*; entries are never
+  added twice.
+- **Games → +** opens the same browser, then the usual game form with the app
+  already filled in. Picking an app that is already listed opens that entry.
+- *Enter package…* at the bottom of the browser is still there for apps the
+  browser does not list.
+
+`yay_inspect --app <package>` does the work, in one process, running three
+queries **concurrently**: `cmd package path` (where the APKs are), `dumpsys
+package` (what PackageManager currently says) and `cmd appops get` (current
+modes).
+
+| Per component | Source |
+|---|---|
+| name, type, `exported`, permission, process, provider authorities, launcher flag, intent-filter actions | the compiled manifest of **every** APK of the app (base + splits) |
+| **current state** — `default` / `enabled` / `disabled` | the per-user override lists in `dumpsys package` |
+| ads / analytics tag | a hand-written list of well-known SDK package prefixes |
+
+How the details are decided:
+
+- **`exported`** is the value the platform uses, not just the attribute: a
+  component with no `android:exported` is exported if it has an intent filter
+  (providers: if `targetSdk < 17`).
+- **State** is the manifest default, overridden by whatever was changed at
+  runtime (`pm disable`, another tool, this module's own rules). When the default
+  is a `@bool/...` resource (WorkManager's `SystemAlarmService` is the classic
+  example) the app's real default lives in `resources.arsc`, which is not
+  resolved — the row says **"default set by app"** rather than guessing.
+- **Ads / analytics** is a heuristic and *only* a hint: a miss means "not
+  recognised", never "clean".
+- **App ops** lists every op this Android version knows (ops introduced after
+  your SDK are hidden, since `cmd appops set` rejects them) with its current mode,
+  plus any op your ROM reports that the table has never heard of, under *Other*.
+
+```sh
+yay_inspect --app <package>         # everything above, as JSON
+yay_inspect --components <package>  # components only
+yay_inspect --appops [package]      # app ops (with <package>: current modes)
+```
+
+Limits: user 0 only; Intent-Firewall (IFW) rules are not read (this module
+disables via PackageManager); `dumpsys package` / `cmd appops get` are AOSP shell
+output, not an API, so run `yay_inspect --app <pkg>` once on your ROM if a list
+looks wrong — the parsers are tested against **synthetic** samples written from
+the AOSP source, not captured dumps. App labels and icons come from KernelSU's
+`getPackagesInfo` / `ksu://icon`; on other managers the list falls back to
+package names and letters.
+
+**On [AppManager](https://github.com/MuntashirAkon/AppManager)** (the reference
+for what such a browser should show): its code is GPL-3.0-or-later, so it was
+used to decide *what data matters*, and nothing was copied or translated —
+`yay_inspect` is written from the documented AXML format and AOSP behaviour. See
+`NOTICE`.
+
+---
+
 ## Logs
 
 ```
@@ -577,6 +642,38 @@ yay/
 ---
 
 ## Changelog
+
+**v1.6**
+- **Rules and Games are added by picking an app.** The same app browser as the
+  Boost/Isolate lists (launcher icons, search, user/system), then — for Rules — a
+  per-category inspector: activities, services, receivers, providers and app ops,
+  each with filters, current state, intent-filter actions and multi-select. The
+  old "type the package, then browse" dialogs and `ComponentPicker` /
+  `AppopPicker` are gone.
+- **`yay_inspect` rewritten** (`--app <pkg>`): all APKs including splits, current
+  component state from PackageManager, effective `exported`, intent filters,
+  permission/process/authorities, a launcher flag, an ads/analytics hint, app-op
+  modes, SDK-aware op list (45 ops that were missing added). Three queries run
+  concurrently.
+- **Fixed — the old component browser always came back empty.** The AXML parser
+  declared `attributeStart` as 32-bit (it is 16-bit in `ResXMLTree_attrExt`), which
+  shifted every later field and made `attribute_count` read 0 for every element, so
+  no attribute — not even `android:name` — was ever parsed. Found by running the
+  parser on a real `aapt`-compiled manifest. Also fixed: `exported` ignored the
+  intent-filter default, `@bool` attributes were silently treated as true, only the
+  base APK was read, and `cmd appops get` was parsed with a format AOSP does not use.
+- **Fixed — a damaged manifest could crash the tool.** `string_count` from the file
+  was trusted when allocating the string table (a `bad_alloc` inside a `noexcept`
+  function is `std::terminate`), and a length check could overflow on 32-bit. Found
+  by fuzzing; the parser now survives 150k mutated manifests under ASan/UBSan.
+- **Fixed — the WebUI drew under the status bar.** Only the bottom inset was
+  handled. One `--inset-*` definition now combines `--window-inset-*`,
+  `--safe-area-inset-*` and `env(safe-area-inset-*)`; the shell pads the top and
+  sides, bottom sheets clear the gesture bar, and the floating buttons sit on the
+  measured navbar.
+- Tests: `tests/inspect_test.cpp` (real APK fixtures + fuzzing), `tests/e2e_inspect.sh`
+  (real APKs, base + split, fake `cmd`/`dumpsys`), `AppInspectSheet` and inset-contract
+  tests, and the Rules/Games add flows inside the full-app smoke test; all run in CI.
 
 **v1.5.1**
 - **Private DNS now lives in the Network tab** (its own card at the top, independent

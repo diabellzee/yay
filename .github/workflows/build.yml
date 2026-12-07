@@ -65,6 +65,11 @@ jobs:
           g++ -std=c++20 -Isrc -I"$JSON_INC" -Wno-unused-result \
               tests/net_knobs_test.cpp src/net_knobs.cpp src/json_config.cpp src/logger.cpp -o /tmp/net_knobs_test
           /tmp/net_knobs_test
+          g++ -std=c++20 -Isrc -Wno-unused-result \
+              tests/inspect_test.cpp src/axml_parser.cpp src/zip_reader.cpp src/package_state.cpp \
+              src/appops_state.cpp src/trackers.cpp src/logger.cpp -lz -o /tmp/inspect_test
+          /tmp/inspect_test
+          sh tests/e2e_inspect.sh
 
       - name: Verify binaries
         run: |

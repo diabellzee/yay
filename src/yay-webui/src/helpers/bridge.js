@@ -618,86 +618,86 @@ export async function getAppLabels(names, onChunk) {
 /** KernelSU serves launcher icons itself; the <img> falls back to a letter. */
 export const appIconUrl = (packageName) => `ksu://icon/${packageName}`
 
-// ── yay_inspect: on-demand component/appops browser ────────────────────────
-// Backs the "Add component" / "Add appops override" pickers so the person
-// doesn't have to manually dumpsys+grep over a terminal. Both read-only,
-// invoked lazily (only when a picker modal opens), never during boot apply.
+// ── yay_inspect: the "add rule" app inspector ───────────────────────────────
+// One read-only call per picked app, run lazily when the user chooses an app —
+// never during boot apply. `yay_inspect --app` returns, in one JSON object, the
+// app's activities / services / receivers / providers (from the manifests of
+// ALL its APKs, with their CURRENT enabled state) and every app-op with its
+// current mode. See src/main_inspect.cpp for the exact shape.
 const INSPECT_BIN = '/data/adb/modules/yay/bin/yay_inspect'
 
-// Basic Android package-name shape check before it ever reaches a shell
-// command — not a security boundary (exec_util on the native side doesn't
-// interpolate through a shell for this arg either), just a fast client-side
-// guard against obviously-wrong input before spawning a process for it.
-const PACKAGE_RE = /^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$/
+// Android package-name shape. The native side validates again and never goes
+// through a shell for this argument; this just rejects obvious typos before a
+// process is spawned.
+const PACKAGE_RE = /^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$/
 
-export async function inspectComponents(packageName) {
-  if (!PACKAGE_RE.test(packageName)) {
-    throw new Error(`invalid package name: ${packageName}`)
-  }
+export const isValidPackageName = (s) => PACKAGE_RE.test(String(s ?? '').trim())
+
+/**
+ * @returns {Promise<{
+ *   package: string, apks: number, target_sdk: number, app_state: string,
+ *   components: Array<{type: 'activity'|'service'|'receiver'|'provider', name: string,
+ *     exported: boolean, exported_explicit: boolean, state: 'default'|'enabled'|'disabled',
+ *     enabled: boolean, enabled_known: boolean, launcher: boolean,
+ *     permission?: string, process?: string, authorities?: string,
+ *     tracker?: 'ads'|'analytics', actions?: string[]}>,
+ *   appops: Array<{op: string, label: string, category: string, mode: string, touched: boolean}>,
+ *   sources: {manifest: boolean, state: boolean, appops: boolean}
+ * }>}
+ */
+export async function inspectApp(packageName) {
+  const pkg = String(packageName ?? '').trim()
+  if (!PACKAGE_RE.test(pkg)) throw new Error(`invalid package name: ${pkg}`)
 
   if (!isLive()) {
-    await mockDelay()
-    return mockInspectComponents(packageName)
+    await mockDelay(350)
+    return mockInspectApp(pkg)
   }
 
-  const { errno, stdout, stderr } = await exec(`${INSPECT_BIN} --components "${packageName}"`)
-  if (errno !== 0) throw new Error(`inspectComponents: ${stderr || 'yay_inspect failed'}`)
+  const { errno, stdout, stderr } = await exec(`${INSPECT_BIN} --app "${pkg}"`)
+  if (errno !== 0) throw new Error(stderr.trim() || 'yay_inspect failed')
 
   let parsed
   try {
     parsed = JSON.parse(stdout)
   } catch {
-    throw new Error('inspectComponents: could not parse yay_inspect output')
+    throw new Error('could not parse yay_inspect output')
   }
   if (parsed.error) throw new Error(parsed.error)
-  return parsed.components ?? []
+  return parsed
 }
 
-export async function inspectAppops(packageName = '') {
-  if (packageName && !PACKAGE_RE.test(packageName)) {
-    throw new Error(`invalid package name: ${packageName}`)
+// Representative data, same shape as the real thing, so the whole flow is
+// clickable in a plain browser tab and testable without a device.
+function mockInspectApp(pkg) {
+  const c = (type, name, extra = {}) => ({
+    type, name: name.startsWith('.') ? pkg + name : name,
+    exported: false, exported_explicit: false, state: 'default', enabled: true, enabled_known: true,
+    launcher: false, ...extra,
+  })
+  return {
+    package: pkg, apks: 2, target_sdk: 31, app_state: 'default',
+    components: [
+      c('activity', '.MainActivity', { exported: true, exported_explicit: true, launcher: true, actions: ['android.intent.action.MAIN'] }),
+      c('activity', '.SettingsActivity'),
+      c('activity', 'com.google.android.gms.ads.AdActivity', { exported: true, exported_explicit: true, tracker: 'ads' }),
+      c('service', '.BackgroundSyncService', { state: 'disabled', enabled: false, process: ':sync' }),
+      c('service', 'androidx.work.impl.background.systemalarm.SystemAlarmService', { enabled_known: false }),
+      c('receiver', '.BootReceiver', { exported: true, exported_explicit: true, actions: ['android.intent.action.BOOT_COMPLETED', 'android.intent.action.MY_PACKAGE_REPLACED'] }),
+      c('receiver', 'com.google.firebase.iid.FirebaseInstanceIdReceiver', { exported: true, exported_explicit: true, permission: 'com.google.android.c2dm.permission.SEND' }),
+      c('receiver', 'com.applovin.impl.sdk.AppLovinBroadcastReceiver', { tracker: 'ads', state: 'disabled', enabled: false }),
+      c('provider', '.DataProvider', { authorities: pkg + '.data' }),
+      c('provider', 'com.google.firebase.provider.FirebaseInitProvider', { tracker: 'analytics', authorities: pkg + '.firebaseinitprovider' }),
+    ],
+    appops: [
+      { op: 'android:coarse_location', label: 'Coarse location', category: 'Location', mode: 'foreground', touched: true },
+      { op: 'android:fine_location', label: 'Fine location', category: 'Location', mode: 'default', touched: false },
+      { op: 'android:camera', label: 'Camera', category: 'Camera & Mic', mode: 'ignore', touched: true },
+      { op: 'android:record_audio', label: 'Record audio', category: 'Camera & Mic', mode: 'default', touched: false },
+      { op: 'android:wake_lock', label: 'Keep device awake', category: 'Usage & Background', mode: 'allow', touched: true },
+      { op: 'android:get_usage_stats', label: 'Get usage stats', category: 'Usage & Background', mode: 'default', touched: false },
+      { op: 'android:system_alert_window', label: 'Draw over other apps', category: 'UI & Windows', mode: 'default', touched: false },
+    ],
+    sources: { manifest: true, state: true, appops: true },
   }
-
-  if (!isLive()) {
-    await mockDelay()
-    return mockInspectAppops()
-  }
-
-  const cmd = packageName
-    ? `${INSPECT_BIN} --appops "${packageName}"`
-    : `${INSPECT_BIN} --appops`
-  const { errno, stdout, stderr } = await exec(cmd)
-  if (errno !== 0) throw new Error(`inspectAppops: ${stderr || 'yay_inspect failed'}`)
-
-  let parsed
-  try {
-    parsed = JSON.parse(stdout)
-  } catch {
-    throw new Error('inspectAppops: could not parse yay_inspect output')
-  }
-  if (parsed.error) throw new Error(parsed.error)
-  return parsed.ops ?? []
-}
-
-// Small representative fixture so the picker UI is fully clickable/
-// demoable in a plain browser tab, without a device to actually read a
-// manifest from.
-function mockInspectComponents(packageName) {
-  return [
-    { type: 'activity', name: `${packageName}.MainActivity`, exported: true, exported_explicit: true, enabled: true },
-    { type: 'activity', name: `${packageName}.SettingsActivity`, exported: false, exported_explicit: false, enabled: true },
-    { type: 'service', name: `${packageName}.BackgroundSyncService`, exported: false, exported_explicit: true, enabled: true },
-    { type: 'receiver', name: `${packageName}.BootReceiver`, exported: true, exported_explicit: true, enabled: true },
-    { type: 'provider', name: `${packageName}.FileProvider`, exported: false, exported_explicit: true, enabled: true },
-  ]
-}
-
-function mockInspectAppops() {
-  return [
-    { op: 'android:coarse_location', label: 'Coarse location', category: 'Location', active: true },
-    { op: 'android:fine_location', label: 'Fine location', category: 'Location', active: false },
-    { op: 'android:camera', label: 'Camera', category: 'Camera & Mic', active: false },
-    { op: 'android:get_usage_stats', label: 'Get usage stats', category: 'Usage & Background', active: true },
-    { op: 'android:system_alert_window', label: 'Draw over other apps', category: 'UI & Windows', active: false },
-  ]
 }

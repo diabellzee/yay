@@ -31,7 +31,7 @@ describe('AppPicker', () => {
     // toggling a row emits (pkg, on)
     const box = document.querySelector('.lazy-row input[type=checkbox]')
     box.checked = true; box.dispatchEvent(new Event('change'))
-    expect(w.emitted('toggle')[0]).toEqual(['com.android.chrome', true])
+    expect(w.emitted('toggle')[0]).toEqual(['com.android.chrome', true, 'com.android.chrome'])   // (pkg, on, label)
 
     // System tab shows system packages
     const tabs = [...document.querySelectorAll('button')].filter((b) => b.textContent.trim() === 'System apps')

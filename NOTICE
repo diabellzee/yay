@@ -35,6 +35,22 @@ Behavioural differences from PingPimp are listed in README.md ("Network
 engine → What changed from PingPimp"). The preset values are PingPimp's; they
 have not been independently benchmarked here.
 
+AppManager (reference only — nothing copied)
+--------------------------------------------
+yay_inspect and the WebUI's per-category app inspector were designed after
+looking at what AppManager (https://github.com/MuntashirAkon/AppManager, by
+Muntashir Al-Islam) shows for an app's components and app ops.
+
+  License of AppManager: GPL-3.0-or-later (CC-BY-SA-4.0 for docs).
+
+No AppManager source code, data or assets are included in or were translated
+into this project. The binary-manifest decoder is written from the AXML format
+documented in AOSP's ResourceTypes.h, the component-state and app-op readers from
+the output formats of AOSP's `dumpsys package` and `cmd appops get`, and the
+ad/analytics prefix list is hand-written. If code were ever ported from
+AppManager, this project would become a derivative work and would have to be
+distributed under GPL-3.0-or-later; keep that in mind before doing so.
+
 Other dependencies
 ------------------
 nlohmann/json (MIT) is fetched at build time; Vue, Vue Router, Pinia, Vite,

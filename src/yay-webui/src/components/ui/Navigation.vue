@@ -4,7 +4,7 @@
            bg-surface-container shadow-lg z-50
            md:left-0 md:top-0 md:bottom-0 md:right-auto md:w-20 md:h-full md:flex-col md:justify-center"
     :style="{
-      paddingBottom: 'var(--window-inset-bottom, env(safe-area-inset-bottom, 0px))',
+      paddingBottom: 'var(--inset-bottom)',
     }">
     <div class="w-full h-16 flex items-center justify-around md:h-auto md:flex-col md:gap-2 md:py-6">
       <router-link v-for="item in items" :key="item.path" :to="item.path"
