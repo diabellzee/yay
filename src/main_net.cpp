@@ -38,7 +38,7 @@
 #include <csignal>
 #include <cstdio>
 #include <cstring>
-#include <fstream>
+#include "sys_util.h"
 #include <optional>
 #include <string>
 
@@ -171,6 +171,7 @@ public:
             if (dn >= 0) {
                 ::dup2(dn, STDIN_FILENO);
                 ::dup2(dn, STDERR_FILENO);
+                if (dn > STDERR_FILENO) ::close(dn);
             }
             ::dup2(p[1], STDOUT_FILENO);
             // -T N replays the last N lines first, so the current foreground
@@ -241,11 +242,9 @@ void write_status(const Json& j) noexcept
 {
     try {
         const std::string tmp = std::string(kStatusPath) + ".tmp";
-        {
-            std::ofstream f(tmp, std::ios::trunc);
-            f << j.dump();
+        if (sysutil::write_file(tmp, j.dump())) {
+            ::rename(tmp.c_str(), kStatusPath);
         }
-        ::rename(tmp.c_str(), kStatusPath);
     } catch (...) {
     }
 }
@@ -398,6 +397,7 @@ private:
     {
         if (!cfg_.auto_mode) return;
         events_ok_ = logcat_.start();
+        if (events_ok_) logcat_since_ = Clock::now();
         if (!events_ok_) {
             Logger::warn("yay_net: cannot start logcat — Smart Auto inactive");
         }
@@ -408,6 +408,9 @@ private:
     {
         logcat_.stop();
         events_ok_ = false;
+        // A logcat that ran for a while was healthy: the give-up budget is for
+        // a tight crash loop, not for one restart every few days.
+        if (Clock::now() - logcat_since_ > std::chrono::seconds(60)) respawns_ = 0;
         if (cfg_.auto_mode && respawns_ < kMaxRespawns) {
             const int backoff = 2000 << respawns_; // 2 s, 4 s, 8 s
             ++respawns_;
@@ -493,6 +496,7 @@ private:
     bool events_ok_ = false;
     bool quit_ = false;
     int respawns_ = 0;
+    Clock::time_point logcat_since_{};
     Clock::time_point confirm_due_ = Clock::time_point::max();
     Clock::time_point respawn_due_ = Clock::time_point::max();
 };
@@ -559,14 +563,21 @@ int cmd_start()
     return 0;
 }
 
-void stop_running()
+// SIGTERM first (clean exit), SIGKILL if it is stuck mid-command. Returns true
+// when no instance is left. The logcat child dies with the daemon (PDEATHSIG).
+bool stop_running()
 {
     const pid_t pid = daemon_util::lock_holder(kLockPath);
-    if (pid <= 0) return;
+    if (pid <= 0) return true;
     ::kill(pid, SIGTERM);
-    for (int i = 0; i < 30 && daemon_util::lock_holder(kLockPath) > 0; ++i) {
+    for (int i = 0; i < 60 && daemon_util::lock_holder(kLockPath) > 0; ++i) {
         ::poll(nullptr, 0, 100);
     }
+    if (daemon_util::lock_holder(kLockPath) > 0) {
+        ::kill(pid, SIGKILL);
+        ::poll(nullptr, 0, 200);
+    }
+    return daemon_util::lock_holder(kLockPath) <= 0;
 }
 
 int cmd_stop()
@@ -575,7 +586,10 @@ int cmd_stop()
         std::puts("yay_net: not running");
         return 0;
     }
-    stop_running();
+    if (!stop_running()) {
+        std::puts("yay_net: could not be stopped");
+        return 1;
+    }
     std::puts("yay_net: stopped");
     return 0;
 }

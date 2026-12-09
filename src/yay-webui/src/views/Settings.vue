@@ -146,7 +146,7 @@ async function toggleWatcher(value) {
   watcherEnabled.value = value
   try {
     await setWatcherEnabled(value)
-    showToast(value ? 'Watcher enabled — takes effect next boot' : 'Watcher disabled')
+    showToast(value ? 'Watcher enabled' : 'Watcher disabled')
   } catch (e) {
     watcherEnabled.value = !value
     showToast(`Error: ${e.message}`)
@@ -160,7 +160,16 @@ function openExportModal() {
   showExportModal.value = true
 
   const dest = `/sdcard/yay_logs_${Date.now()}.tar.gz`
-  exec(`tar -czf "${dest}" -C /data/adb/yay run.log config 2>&1`)
+  // Stage a copy first so the Private-DNS endpoint (a personal NextDNS ID)
+  // is redacted before the archive lands on shared storage.
+  const stage = `/data/local/tmp/yay_export_${Date.now()}`
+  exec(
+    `mkdir -p "${stage}/config" && ` +
+      `cp /data/adb/yay/run.log /data/adb/yay/run.log.1 /data/adb/yay/run.log.2 "${stage}/" 2>/dev/null; ` +
+      `cp /data/adb/yay/config/*.json "${stage}/config/" 2>/dev/null; ` +
+      `sed -i -E 's/("wifi_host"[[:space:]]*:[[:space:]]*)"[^"]*"/\\1"<redacted>"/' "${stage}/config/dns_config.json" 2>/dev/null; ` +
+      `tar -czf "${dest}" -C "${stage}" . 2>&1; rc=$?; rm -rf "${stage}"; exit $rc`,
+  )
     .then(({ errno, stderr }) => {
       if (errno !== 0) {
         exportStatus.value = 'error'

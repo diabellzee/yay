@@ -6,8 +6,7 @@
 #include <cctype>
 #include <cerrno>
 #include <cstring>
-#include <fstream>
-#include <sstream>
+#include "sys_util.h"
 
 #include <fcntl.h>
 #include <unistd.h>
@@ -33,10 +32,10 @@ std::string normalize_ws(std::string_view s)
 
 std::string read_boot_id()
 {
-    std::ifstream f("/proc/sys/kernel/random/boot_id");
-    std::string id;
-    if (f) {
-        std::getline(f, id);
+    std::string id = sysutil::read_file("/proc/sys/kernel/random/boot_id", 256U).value_or("");
+    const auto nl = id.find('\n');
+    if (nl != std::string::npos) {
+        id.erase(nl);
     }
     return id;
 }
@@ -56,13 +55,11 @@ std::string KnobStore::full(std::string_view path) const
 
 std::optional<std::string> KnobStore::read(std::string_view path) const
 {
-    std::ifstream f(full(path));
-    if (!f) {
+    const auto text = sysutil::read_file(full(path));
+    if (!text) {
         return std::nullopt;
     }
-    std::ostringstream ss;
-    ss << f.rdbuf();
-    return normalize_ws(ss.str());
+    return normalize_ws(*text);
 }
 
 bool KnobStore::write_raw(const std::string& full_path, std::string_view value) const

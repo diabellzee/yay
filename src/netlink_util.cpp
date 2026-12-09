@@ -2,7 +2,10 @@
 
 #include <cerrno>
 #include <cstring>
+#include <string>
+#include <unordered_map>
 
+#include <linux/if_link.h>
 #include <linux/netlink.h>
 #include <linux/rtnetlink.h>
 #include <net/if.h>
@@ -19,13 +22,56 @@ constexpr std::size_t nl_align(std::size_t n) noexcept
     return (n + 3U) & ~static_cast<std::size_t>(3U);
 }
 
+// ifindex -> name. if_indextoname() opens a socket + ioctl on every call;
+// during a network change dozens of events arrive back to back, so names are
+// remembered. NEWLINK/DELLINK carry IFLA_IFNAME and keep the map truthful.
+std::unordered_map<unsigned, std::string>& name_cache()
+{
+    static std::unordered_map<unsigned, std::string> cache;
+    return cache;
+}
+
+// Extract IFLA_IFNAME from the attributes following an ifinfomsg.
+[[nodiscard]]
+std::string link_name(const char* attrs, std::size_t attrs_len)
+{
+    std::size_t off = 0;
+    while (off + sizeof(rtattr) <= attrs_len) {
+        rtattr a{};
+        std::memcpy(&a, attrs + off, sizeof(a));
+        if (a.rta_len < sizeof(rtattr) || off + a.rta_len > attrs_len) break;
+        if (a.rta_type == IFLA_IFNAME) {
+            const char* v = attrs + off + RTA_LENGTH(0);
+            const std::size_t vlen = a.rta_len - RTA_LENGTH(0);
+            return std::string(v, ::strnlen(v, vlen));
+        }
+        off += nl_align(a.rta_len);
+    }
+    return {};
+}
+
+[[nodiscard]]
+bool name_matters(const std::string& name, const std::function<bool(std::string_view)>& relevant)
+{
+    return relevant(name);
+}
+
+// Address events: resolve the name through the cache, falling back to one
+// if_indextoname(). An interface we cannot resolve is treated as relevant.
 [[nodiscard]]
 bool iface_matters(unsigned index, const std::function<bool(std::string_view)>& relevant)
 {
+    auto& cache = name_cache();
+    const auto it = cache.find(index);
+    if (it != cache.end()) {
+        return name_matters(it->second, relevant);
+    }
+
     char name[IF_NAMESIZE] = {};
     if (::if_indextoname(index, name) == nullptr) {
         return true;
     }
+    cache.emplace(index, name);
     return relevant(name);
 }
 
@@ -56,7 +102,7 @@ bool drain_route_events(int fd, const std::function<bool(std::string_view)>& rel
         const ssize_t n = ::recv(fd, buf, sizeof(buf), MSG_DONTWAIT);
         if (n < 0) {
             if (errno == EINTR) continue;
-            if (errno == ENOBUFS) { matters = true; continue; }
+            if (errno == ENOBUFS) { matters = true; name_cache().clear(); continue; }
             break;
         }
         if (n == 0) break;
@@ -77,7 +123,24 @@ bool drain_route_events(int fd, const std::function<bool(std::string_view)>& rel
                     if (plen >= sizeof(ifinfomsg)) {
                         ifinfomsg m{};
                         std::memcpy(&m, payload, sizeof(m));
-                        if (m.ifi_index > 0 && iface_matters(static_cast<unsigned>(m.ifi_index), relevant)) {
+                        if (m.ifi_index <= 0) break;
+                        const auto index = static_cast<unsigned>(m.ifi_index);
+
+                        const std::size_t hdr = nl_align(sizeof(ifinfomsg));
+                        const std::string name =
+                            plen > hdr ? link_name(payload + hdr, plen - hdr) : std::string{};
+
+                        if (!name.empty()) {
+                            // Authoritative name straight from the kernel
+                            // (also for DELLINK, where the iface is gone and
+                            // if_indextoname() could no longer resolve it).
+                            if (h.nlmsg_type == RTM_DELLINK) {
+                                name_cache().erase(index);
+                            } else {
+                                name_cache()[index] = name;
+                            }
+                            if (name_matters(name, relevant)) matters = true;
+                        } else if (iface_matters(index, relevant)) {
                             matters = true;
                         }
                     }

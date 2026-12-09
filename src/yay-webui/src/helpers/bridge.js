@@ -72,13 +72,30 @@ function findFileInterface() {
  * for some MMRL WebView configurations) — falls back to a dev mock
  * otherwise so nothing throws outside a module context.
  */
-export async function exec(cmd) {
+const DEFAULT_EXEC_TIMEOUT_MS = 60_000
+// A full apply can legitimately run for minutes (hundreds of `cmd` calls).
+const APPLY_TIMEOUT_MS = 330_000
+
+export async function exec(cmd, { timeout = DEFAULT_EXEC_TIMEOUT_MS } = {}) {
   if (isKSU()) {
+    // Never let a wedged command freeze the UI forever: race it against a
+    // timer. (The command itself keeps running; we just stop waiting.)
+    let timer
     try {
-      const { errno, stdout, stderr } = await ksuExec(cmd)
+      const run = Promise.resolve().then(() => ksuExec(cmd))
+      run.catch(() => {}) // a late rejection after the timeout must not go unhandled
+      const guard = new Promise((_, reject) => {
+        timer = setTimeout(
+          () => reject(new Error(`timed out after ${Math.round(timeout / 1000)}s`)),
+          timeout,
+        )
+      })
+      const { errno, stdout, stderr } = await Promise.race([run, guard])
       return { errno, stdout: stdout ?? '', stderr: stderr ?? '' }
     } catch (e) {
       return { errno: -1, stdout: '', stderr: String(e?.message ?? e) }
+    } finally {
+      clearTimeout(timer)
     }
   }
 
@@ -99,6 +116,9 @@ export function toast(message) {
   }
   console.debug('[bridge:dev] toast:', message)
 }
+
+/** Base64 chars per exec when staging a large file (argv limit is ~128 KiB). */
+const WRITE_CHUNK = 48_000
 
 /** Base64 helpers used to move file content across the exec boundary safely. */
 function toBase64(str) {
@@ -146,10 +166,39 @@ export async function writeFile(path, content) {
   if (isKSU()) {
     const dir = path.slice(0, path.lastIndexOf('/'))
     const b64 = toBase64(content)
-    // mkdir -p defensively, then decode base64 back into place — avoids all
-    // shell-quoting pitfalls for JSON containing quotes/newlines/backslashes.
+    const tmp = `${path}.tmp.web`
+    // Decode base64 into a temp file next to the target, then rename it into
+    // place: the config file is never observed truncated or half-written (the
+    // inotify watcher and yay_apply may read it at any moment), and a failed
+    // write leaves the previous version intact. base64 also avoids every
+    // shell-quoting pitfall for JSON with quotes/newlines/backslashes.
+    //
+    // A single argv is capped at ~128 KiB by the kernel, so a large file is
+    // staged in chunks instead of one giant `echo '<b64>'`.
+    if (b64.length <= WRITE_CHUNK) {
+      const { errno, stderr } = await exec(
+        `mkdir -p "${dir}" 2>/dev/null; printf '%s' '${b64}' | base64 -d > "${tmp}" ` +
+          `&& chmod 600 "${tmp}" && mv -f "${tmp}" "${path}" || { rm -f "${tmp}"; exit 1; }`,
+      )
+      if (errno !== 0) throw new Error(`writeFile: ${stderr}`)
+      return
+    }
+
+    const staged = `${path}.b64.web`
+    for (let i = 0; i < b64.length; i += WRITE_CHUNK) {
+      const part = b64.slice(i, i + WRITE_CHUNK)
+      const redirect = i === 0 ? '>' : '>>'
+      const { errno, stderr } = await exec(
+        `mkdir -p "${dir}" 2>/dev/null; printf '%s' '${part}' ${redirect} "${staged}"`,
+      )
+      if (errno !== 0) {
+        await exec(`rm -f "${staged}"`)
+        throw new Error(`writeFile: ${stderr}`)
+      }
+    }
     const { errno, stderr } = await exec(
-      `mkdir -p "${dir}" 2>/dev/null; echo '${b64}' | base64 -d > "${path}"`,
+      `base64 -d "${staged}" > "${tmp}" && chmod 600 "${tmp}" && mv -f "${tmp}" "${path}"; ` +
+        `rc=$?; rm -f "${staged}" "${tmp}"; exit $rc`,
     )
     if (errno !== 0) throw new Error(`writeFile: ${stderr}`)
     return
@@ -260,7 +309,10 @@ const CACHE = '/data/adb/yay/cache/rules.hash'
 const WATCH_FLAG = '/data/adb/yay/enable_watch'
 const WATCH_FLAG_LEGACY = '/data/adb/modules/yay/enable_watch'
 
-export const PATHS = { CONFIG, LOG, LOG1, BIN, CACHE, WATCH_FLAG }
+// Unsaved rules.json drafts for --dry-run live OUTSIDE the watched config dir.
+export const PREVIEW_RULES = '/data/adb/yay/cache/rules.preview.json'
+
+export const PATHS = { CONFIG, LOG, LOG1, BIN, CACHE, WATCH_FLAG, PREVIEW_RULES }
 
 // ── Config snapshot: ONE root exec for everything ───────────────────────────
 // On KernelSU every readFile()/fileExists() is its own root-shell spawn
@@ -409,31 +461,66 @@ export async function readConfig(name) {
   return JSON.parse(raw)
 }
 
+// All config writes go through one queue, so two quick saves (rules + games,
+// or a double tap) can never interleave their shell commands. The JSON text
+// is snapshotted at call time, so each save writes exactly what was current
+// when it was requested.
+let writeChain = Promise.resolve()
+
 export async function writeConfig(name, obj) {
+  // `async` so a serialisation error becomes a rejection like every other
+  // failure; the snapshot below still happens synchronously, at call time.
   const text = JSON.stringify(obj, null, 2)
-  await writeFile(`${CONFIG}/${name}`, text)
-  configCache.set(name, text)
+  const run = writeChain.then(async () => {
+    await writeFile(`${CONFIG}/${name}`, text)
+    configCache.set(name, text)
+  })
+  writeChain = run.catch(() => {})
+  return run
 }
 
+// yay_apply exit codes: 0 ok, 1 ran but something failed, 2 config unreadable
+// or invalid, 64 bad usage, 75 busy (another apply holds the lock).
 export async function applyRules(extra = '') {
-  return exec(`${BIN} --rules ${extra}`.trim())
+  return exec(`${BIN} --rules ${extra}`.trim(), { timeout: APPLY_TIMEOUT_MS })
 }
 
 export async function applyGame() {
-  return exec(`${BIN} --game`)
+  return exec(`${BIN} --game`, { timeout: APPLY_TIMEOUT_MS })
 }
 
 export async function applyIO() {
-  return exec(`${BIN} --io`)
+  return exec(`${BIN} --io`, { timeout: APPLY_TIMEOUT_MS })
 }
 
 export async function applyFull() {
-  return exec(`${BIN} --full`)
+  return exec(`${BIN} --full`, { timeout: APPLY_TIMEOUT_MS })
 }
 
-export async function dryRunRules() {
-  const { stdout, stderr } = await exec(`${BIN} --rules --dry-run 2>&1`)
+/**
+ * Preview rules.json (or an unsaved copy at `configPath`) without changing
+ * anything on the device. Returns the plan printed by `yay_apply --dry-run`.
+ */
+export async function dryRunRules(configPath) {
+  const cfg = configPath ? ` --config "${configPath}"` : ''
+  const { stdout, stderr } = await exec(`${BIN} --rules --dry-run${cfg} 2>&1`, {
+    timeout: APPLY_TIMEOUT_MS,
+  })
   return stdout || stderr
+}
+
+/** One-line toast text for a finished yay_apply run. */
+export function describeApply({ errno, stdout, stderr }, okText = 'Applied ✓') {
+  const lines = String(stdout || '')
+    .trim()
+    .split('\n')
+    .filter(Boolean)
+  const last = lines[lines.length - 1] || ''
+  if (errno === 0) return okText
+  if (errno === 1) return `Applied with errors${last ? ` — ${last}` : ''} (see Log)`
+  if (errno === 2) return 'Config error — see Log'
+  if (errno === 75) return 'Busy — another apply is running, try again'
+  return `Error: ${String(stderr || last || errno).trim()}`
 }
 
 export async function readLog() {
@@ -463,11 +550,16 @@ export async function isWatcherEnabled() {
   }
 }
 
+// The watcher daemon is started/stopped immediately (no reboot needed); the
+// flag file only decides whether service.sh starts it at boot.
+const WATCH_BIN = '/data/adb/modules/yay/bin/yay_watch'
+
 export async function setWatcherEnabled(enabled) {
   if (enabled) {
     await writeFile(WATCH_FLAG, '')
+    await exec(`${WATCH_BIN} --start`)
   } else {
-    await exec(`rm -f "${WATCH_FLAG}" "${WATCH_FLAG_LEGACY}"`)
+    await exec(`rm -f "${WATCH_FLAG}" "${WATCH_FLAG_LEGACY}"; ${WATCH_BIN} --stop`)
   }
   watcherCache = enabled
 }

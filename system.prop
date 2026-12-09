@@ -1,0 +1,24 @@
+# Loaded by Magisk / KernelSU / APatch at post-fs-data — no process is spawned
+# and nothing depends on `resetprop` being in PATH (this used to be 13 forked
+# `resetprop` calls inside the boot-blocking post-fs-data phase).
+
+# Dex2oat: speed-profile gives fast startup with background JIT
+dalvik.vm.systemuicompilerfilter=speed-profile
+dalvik.vm.systemservercompilerfilter=speed-profile
+pm.dexopt.install=speed-profile
+pm.dexopt.bg-dexopt=speed-profile
+
+# Disable mini debug info — saves RAM, slightly smaller odex
+dalvik.vm.dex2oat-minidebuginfo=false
+dalvik.vm.minidebuginfo=false
+
+# Disable tracing overhead
+debug.hwui.skia_atrace_enabled=false
+debug.atrace.tags.enableflags=0
+persist.traced.enable=0
+persist.debug.trace=0
+
+# Tran specific
+persist.sys.fflag.override.settings_enable_monitor_phantom_procs=false
+ro.tran.hide.freezer=0
+debug.camera.enhance_screen_brightness=0

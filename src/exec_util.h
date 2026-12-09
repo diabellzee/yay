@@ -29,6 +29,10 @@ constexpr std::chrono::seconds kDefaultBatchTotalBudget{5 * 60};
 // (the counter resets on the next successful spawn).
 constexpr size_t kDefaultMaxConsecutiveSpawnFailures = 5U;
 
+// Upper bound on captured stdout/stderr per command. Output beyond it is
+// drained (so the child never blocks on a full pipe) but discarded.
+constexpr size_t kDefaultMaxOutputBytes = 4U * 1024U * 1024U;
+
 struct ExecResult {
     int exit_code = -1;
     std::string stdout_str;
@@ -50,6 +54,15 @@ ExecResult exec_cmd(
 ExecResult exec_cmd(
     std::initializer_list<std::string_view> argv,
     int timeout_sec = static_cast<int>(kDefaultExecTimeout.count())) noexcept;
+
+// Same as exec_cmd, but feeds `input` to the child's stdin (then closes it).
+// The whole exchange — including a child that never reads its stdin — is
+// bounded by `timeout`; SIGPIPE is suppressed for the duration of the call.
+[[nodiscard]]
+ExecResult exec_cmd_stdin(
+    std::span<const std::string_view> argv,
+    std::string_view input,
+    std::chrono::seconds timeout = kDefaultExecTimeout) noexcept;
 
 // Run many independent commands with bounded concurrency and a single
 // dead-man's-switch deadline for the whole batch (no shell, no ART, just
@@ -82,6 +95,6 @@ std::vector<ExecResult> exec_batch(
 [[nodiscard]]
 bool sysfs_write(std::string_view path, std::string_view value) noexcept;
 
-// Read a sysfs node. Returns "" on error.
+// Read a sysfs node (first 1 KiB). Returns "" on error.
 [[nodiscard]]
 std::string sysfs_read(std::string_view path) noexcept;

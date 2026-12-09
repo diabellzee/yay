@@ -29,7 +29,9 @@ public:
                      const std::vector<unsigned>& jail_uids);
 
     // Re-assert the jump rules (netd can rebuild OUTPUT and drop ours).
-    void reassert();
+    // Re-insert the OUTPUT jumps. Returns false when a chain itself has
+    // vanished; the memo is then cleared so the next apply() rebuilds it.
+    [[nodiscard]] bool reassert();
 
     // Remove chains + jumps. Safe to call when nothing is installed.
     void teardown();

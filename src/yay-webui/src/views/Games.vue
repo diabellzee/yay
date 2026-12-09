@@ -172,7 +172,7 @@ import Snackbar      from '@/components/ui/Snackbar.vue'
 import InputField    from '@/components/ui/InputField.vue'
 import AppIcon       from '@/components/ui/AppIcon.vue'
 import AppPicker     from '@/components/ui/AppPicker.vue'
-import { isValidPackageName } from '@/helpers/bridge'
+import { isValidPackageName, describeApply } from '@/helpers/bridge'
 import SearchIcon    from '@/components/icons/Search.vue'
 import CloseIcon     from '@/components/icons/Close.vue'
 import PlusIcon      from '@/components/icons/Plus.vue'
@@ -326,7 +326,6 @@ function removeAndClose() {
 }
 
 async function saveAndApply() {
-  const { errno, stderr } = await store.saveAndApply()
-  showToast(errno === 0 ? 'Game config applied ✓' : `Error: ${stderr}`)
+  showToast(describeApply(await store.saveAndApply(), 'Game config applied ✓'))
 }
 </script>

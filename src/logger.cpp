@@ -1,4 +1,5 @@
 #include "logger.h"
+#include "sys_util.h"
 
 #if __has_include(<android/log.h>)
 #include <android/log.h>
@@ -21,104 +22,47 @@
 
 namespace {
 
+using sysutil::FileDescriptor;
+
 constexpr std::string_view kDefaultTag = "yay";
 constexpr size_t kMaxLogBytes = 256U * 1024U;
 constexpr mode_t kLogFileMode = 0600;
 
-class FileDescriptor {
-public:
-    explicit FileDescriptor(int fd = -1) noexcept
-        : fd_(fd)
-    {
-    }
+// stat()/fstat() are throttled: a burst of lines costs one write() each, and
+// the "was my file rotated away by another process?" check runs at most once
+// per interval (a daemon that logs rarely still re-checks on every line).
+constexpr long long kMaintenanceIntervalMs = 1000;
 
-    FileDescriptor(const FileDescriptor&) = delete;
-    FileDescriptor& operator=(const FileDescriptor&) = delete;
-
-    FileDescriptor(FileDescriptor&& other) noexcept
-        : fd_(other.release())
-    {
-    }
-
-    FileDescriptor& operator=(FileDescriptor&& other) noexcept
-    {
-        if (this != &other) {
-            reset(other.release());
-        }
-        return *this;
-    }
-
-    ~FileDescriptor() noexcept
-    {
-        reset();
-    }
-
-    [[nodiscard]]
-    int get() const noexcept
-    {
-        return fd_;
-    }
-
-    [[nodiscard]]
-    bool valid() const noexcept
-    {
-        return fd_ >= 0;
-    }
-
-    [[nodiscard]]
-    int release() noexcept
-    {
-        const int fd = fd_;
-        fd_ = -1;
-        return fd;
-    }
-
-    void reset(int fd = -1) noexcept
-    {
-        if (fd_ >= 0) {
-            while (::close(fd_) < 0 && errno == EINTR) {
-            }
-        }
-        fd_ = fd;
-    }
-
-private:
-    int fd_;
-};
+// Debug lines (and their logcat traffic) are opt-in: `touch /data/adb/yay/debug`.
+constexpr const char* kDebugFlagPath = "/data/adb/yay/debug";
 
 struct LoggerState {
     std::mutex mutex;
     std::string tag{kDefaultTag};
     std::string path;
     FileDescriptor file;
+    bool debug = false;
+    unsigned long long approx_size = 0ULL;
+    long long last_maintenance_ms = -kMaintenanceIntervalMs;
 };
 
-[[nodiscard]]
 LoggerState& state() noexcept
 {
-    static LoggerState logger_state;
-    return logger_state;
+    static LoggerState log_state;
+    return log_state;
 }
 
 [[nodiscard]]
-constexpr std::string_view level_prefix(LogLevel level) noexcept
+long long monotonic_ms() noexcept
 {
-    switch (level) {
-        case LogLevel::DEBUG:
-            return "D";
-        case LogLevel::INFO:
-            return "I";
-        case LogLevel::WARN:
-            return "W";
-        case LogLevel::ERR:
-            return "E";
+    struct timespec ts {};
+    if (::clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return 0;
     }
-
-    return "?";
+    return static_cast<long long>(ts.tv_sec) * 1000LL + ts.tv_nsec / 1000000LL;
 }
 
 #if YAY_HAS_ANDROID_LOG
-[[nodiscard]]
 constexpr android_LogPriority android_priority(LogLevel level) noexcept
 {
     switch (level) {
@@ -131,168 +75,146 @@ constexpr android_LogPriority android_priority(LogLevel level) noexcept
         case LogLevel::ERR:
             return ANDROID_LOG_ERROR;
     }
-
     return ANDROID_LOG_DEFAULT;
 }
 #endif
 
-[[nodiscard]]
+constexpr char level_prefix(LogLevel level) noexcept
+{
+    switch (level) {
+        case LogLevel::DEBUG:
+            return 'D';
+        case LogLevel::INFO:
+            return 'I';
+        case LogLevel::WARN:
+            return 'W';
+        case LogLevel::ERR:
+            return 'E';
+    }
+    return '?';
+}
+
 std::string_view basename(std::string_view path) noexcept
 {
-    const auto pos = path.find_last_of("/\\");
-    if (pos == std::string_view::npos) {
-        return path;
-    }
-    return path.substr(pos + 1U);
+    const auto slash = path.find_last_of('/');
+    return slash == std::string_view::npos ? path : path.substr(slash + 1U);
 }
 
-[[nodiscard]]
-bool write_all(int fd, std::string_view value) noexcept
+void rotate_files(const std::string& path) noexcept
 {
-    const auto* data = value.data();
-    size_t remaining = value.size();
-
-    while (remaining > 0U) {
-        const auto written = ::write(fd, data, remaining);
-        if (written < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            return false;
-        }
-        if (written == 0) {
-            return false;
-        }
-
-        const auto written_size = static_cast<size_t>(written);
-        data += written_size;
-        remaining -= written_size;
+    try {
+        const std::string one = path + ".1";
+        const std::string two = path + ".2";
+        static_cast<void>(::rename(one.c_str(), two.c_str()));
+        static_cast<void>(::rename(path.c_str(), one.c_str()));
+    } catch (...) {
     }
-
-    return true;
 }
 
-void rotate_if_needed(LoggerState& log_state)
+void open_log_file(LoggerState& s) noexcept
 {
-    if (log_state.path.empty()) {
+    s.file.reset();
+    s.approx_size = 0ULL;
+    if (s.path.empty()) {
         return;
     }
 
     struct stat st {};
-    if (::stat(log_state.path.c_str(), &st) != 0) {
-        return;
+    if (::stat(s.path.c_str(), &st) == 0 && st.st_size >= 0 &&
+        static_cast<unsigned long long>(st.st_size) >= kMaxLogBytes) {
+        rotate_files(s.path);
     }
 
-    if (st.st_size >= 0 &&
-        static_cast<unsigned long long>(st.st_size) <
-            static_cast<unsigned long long>(kMaxLogBytes)) {
-        return;
-    }
-
-    log_state.file.reset();
-
-    const std::string rotated = log_state.path + ".1";
-    static_cast<void>(::rename(log_state.path.c_str(), rotated.c_str()));
-}
-
-// True when another process rotated the log out from under us (renamed
-// run.log -> run.log.1, as yay_apply does at boot and on size). Our fd then
-// still points at the renamed file, so a long-lived process (yay_dns,
-// yay_watch) would keep appending to run.log.1 forever while run.log — what
-// the WebUI shows as "Current" — stays empty. Compare the open file's
-// identity with whatever the path names now. A vanished path counts as
-// rotated too: reopening (O_CREAT) recreates it.
-[[nodiscard]]
-bool file_was_rotated_away(const LoggerState& log_state) noexcept
-{
-    struct stat on_path {};
-    if (::stat(log_state.path.c_str(), &on_path) != 0) {
-        return errno == ENOENT;
-    }
-
-    struct stat opened {};
-    if (::fstat(log_state.file.get(), &opened) != 0) {
-        return false;
-    }
-    return opened.st_ino != on_path.st_ino || opened.st_dev != on_path.st_dev;
-}
-
-void open_log_file(LoggerState& log_state)
-{
-    if (log_state.path.empty()) {
-        log_state.file.reset();
-        return;
-    }
-
-    rotate_if_needed(log_state);
-
-    log_state.file.reset(::open(
-        log_state.path.c_str(),
+    s.file.reset(::open(
+        s.path.c_str(),
         O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC,
         kLogFileMode));
+
+    if (s.file.valid() && ::fstat(s.file.get(), &st) == 0 && st.st_size >= 0) {
+        s.approx_size = static_cast<unsigned long long>(st.st_size);
+    }
+}
+
+// Another process (yay_apply --rotate-log / --full) may have renamed our
+// file away: our fd then points at run.log.1 and new lines would land there.
+[[nodiscard]]
+bool file_was_rotated_away(const LoggerState& s) noexcept
+{
+    struct stat on_disk {};
+    struct stat ours {};
+    if (::stat(s.path.c_str(), &on_disk) != 0) {
+        return true;
+    }
+    if (::fstat(s.file.get(), &ours) != 0) {
+        return true;
+    }
+    return on_disk.st_ino != ours.st_ino || on_disk.st_dev != ours.st_dev;
+}
+
+void maintain(LoggerState& s) noexcept
+{
+    if (s.path.empty()) {
+        return;
+    }
+
+    const long long now = monotonic_ms();
+    if (s.file.valid() && now - s.last_maintenance_ms < kMaintenanceIntervalMs) {
+        return;
+    }
+    s.last_maintenance_ms = now;
+
+    if (s.file.valid() && file_was_rotated_away(s)) {
+        s.file.reset();
+    }
+    // Only the process that still owns the live file rotates it, so two
+    // writers noticing "too big" at once don't rotate twice.
+    if (s.file.valid() && s.approx_size >= kMaxLogBytes) {
+        rotate_files(s.path);
+        s.file.reset();
+    }
+    if (!s.file.valid()) {
+        open_log_file(s);
+    }
 }
 
 void write_file_log(
-    LoggerState& log_state,
+    LoggerState& s,
     LogLevel level,
     std::string_view msg,
     const std::source_location& location)
 {
-    if (!log_state.file.valid()) {
+    maintain(s);
+    if (!s.file.valid()) {
         return;
     }
 
-    if (file_was_rotated_away(log_state)) {
-        log_state.file.reset();
-    }
-    rotate_if_needed(log_state);
-    if (!log_state.file.valid()) {
-        open_log_file(log_state);
-    }
-    if (!log_state.file.valid()) {
-        return;
-    }
-
+    std::array<char, 32U> timestamp {};
     const std::time_t now = std::time(nullptr);
-    std::tm local {};
-    std::array<char, 20U> timestamp {};
-
+    struct tm local {};
     if (::localtime_r(&now, &local) == nullptr ||
-        std::strftime(
-            timestamp.data(),
-            timestamp.size(),
-            "%m-%d %H:%M:%S",
-            &local) == 0U) {
+        std::strftime(timestamp.data(), timestamp.size(), "%m-%d %H:%M:%S", &local) == 0U) {
         timestamp[0] = '\0';
     }
 
-    std::array<char, 32U> line {};
-    const int line_length = std::snprintf(
-        line.data(),
-        line.size(),
-        "%u",
-        location.line());
+    // One buffer, one write(): O_APPEND makes it atomic, so lines from
+    // yay_apply / yay_dns / yay_net / yay_watch can never interleave.
+    std::string line;
+    line.reserve(msg.size() + 64U);
+    line += '[';
+    line += timestamp.data();
+    line += ' ';
+    line += level_prefix(level);
+    line += ' ';
+    line += basename(location.file_name());
+    line += ':';
+    line += std::to_string(location.line());
+    line += "] ";
+    line += msg;
+    line += '\n';
 
-    const std::string_view file_name = basename(location.file_name());
-    const size_t line_size =
-        line_length > 0
-            ? std::min(static_cast<size_t>(line_length), line.size() - 1U)
-            : 0U;
-    const std::string_view source_line(
-        line.data(),
-        line_size);
-
-    static_cast<void>(write_all(log_state.file.get(), "["));
-    static_cast<void>(write_all(log_state.file.get(), timestamp.data()));
-    static_cast<void>(write_all(log_state.file.get(), " "));
-    static_cast<void>(write_all(log_state.file.get(), level_prefix(level)));
-    static_cast<void>(write_all(log_state.file.get(), " "));
-    static_cast<void>(write_all(log_state.file.get(), file_name));
-    static_cast<void>(write_all(log_state.file.get(), ":"));
-    static_cast<void>(write_all(log_state.file.get(), source_line));
-    static_cast<void>(write_all(log_state.file.get(), "] "));
-    static_cast<void>(write_all(log_state.file.get(), msg));
-    static_cast<void>(write_all(log_state.file.get(), "\n"));
+    if (sysutil::write_all(s.file.get(), line)) {
+        s.approx_size += line.size();
+    }
 }
 
 } // namespace
@@ -305,7 +227,19 @@ void Logger::init(std::string_view tag, std::string_view log_file) noexcept
 
         log_state.tag = tag.empty() ? std::string(kDefaultTag) : std::string(tag);
         log_state.path = std::string(log_file);
+        log_state.debug = ::access(kDebugFlagPath, F_OK) == 0;
+        log_state.last_maintenance_ms = -kMaintenanceIntervalMs;
         open_log_file(log_state);
+    } catch (...) {
+    }
+}
+
+void Logger::rotate(std::string_view log_file) noexcept
+{
+    try {
+        if (!log_file.empty()) {
+            rotate_files(std::string(log_file));
+        }
     } catch (...) {
     }
 }
@@ -318,6 +252,10 @@ void Logger::log(
     try {
         auto& log_state = state();
         std::lock_guard lock(log_state.mutex);
+
+        if (level == LogLevel::DEBUG && !log_state.debug) {
+            return;
+        }
 
 #if YAY_HAS_ANDROID_LOG
         const size_t capped_size = std::min(

@@ -12,6 +12,10 @@ public:
         std::string_view tag,
         std::string_view log_file = {}) noexcept;
 
+    // Shift run.log -> run.log.1 -> run.log.2 (oldest dropped). Safe to call
+    // before init() and from a process that never logs to that file.
+    static void rotate(std::string_view log_file) noexcept;
+
     static void log(
         LogLevel level,
         std::string_view msg,

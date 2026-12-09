@@ -2,77 +2,53 @@
 #include "exec_util.h"
 #include "hash_util.h"
 #include "logger.h"
+
+#include <cstdio>
+#include <ctime>
+#include <optional>
+#include <poll.h>
 #include <string>
 #include <string_view>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
-// Hash cache I/O delegated entirely to hashutil — atomic write (fsync + rename)
-// instead of a local fopen/fprintf helper, so a power-cycle mid-write can't
-// leave a corrupt/truncated hash file that would falsely skip a future apply.
-
-// "cmd package disable pkg/comp1 pkg/comp2 ..." is NOT supported by Android
-// pm — runDisable()/runEnable() in PackageManagerShellCommand take a single
-// PACKAGE_OR_COMPONENT positional argument, no batch form. One component is
-// still one process, but instead of running them strictly one-at-a-time we
-// fire them through exec_batch with bounded concurrency: `cmd package` is
-// IPC/IO-bound (binder call into system_server), so overlapping several at
-// once is a real wall-clock win, not just busywork. Both the per-item
-// timeout and the overall batch budget come from exec_batch's safe
-// defaults (see exec_util.h) — they exist as a dead-man's switch for a
-// wedged device, not because this path is expected to run often: it's only
-// reached on install (--full) or when rules.json actually changes
-// (hash-guarded below), never on a no-op boot.
-
 namespace {
+
+// A journal older than this triggers one full re-apply: it self-heals state
+// lost behind our back (app uninstall+reinstall, `pm clear` on some ROMs).
+constexpr long long kJournalMaxAgeSec = 7LL * 24LL * 3600LL;
+// A revert that keeps failing (package gone for good) is dropped after this.
+constexpr int kMaxRevertTries = 3;
+constexpr int kPackageManagerWaitTries = 30;
 
 // Android package/component identifiers are Java-style dotted identifiers:
 // letters, digits, '.', '_', '$'. No whitespace, no '/', no control chars.
-// This is a cheap sanity filter so a malformed config entry (stray
-// newline, accidental path separator, empty segment) fails fast and loud
-// here instead of being silently swallowed into a `cmd package disable`
-// call that does something surprising or just errors out deep in
-// system_server. This matters more once rules.json may be written by
-// something other than a human editing JSON by hand (e.g. a future web
-// UI) — config-driven strings shouldn't be trusted at face value before
-// they become process arguments.
+// Config-driven strings become process arguments, so they are validated first.
 [[nodiscard]]
-bool looks_like_valid_identifier(std::string_view s) noexcept {
+bool looks_like_valid_identifier(std::string_view s) noexcept
+{
     if (s.empty()) return false;
     for (char c : s) {
-        const bool ok =
-            (c >= 'a' && c <= 'z') ||
-            (c >= 'A' && c <= 'Z') ||
-            (c >= '0' && c <= '9') ||
-            c == '.' || c == '_' || c == '$';
+        const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                        (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '$';
         if (!ok) return false;
     }
-    // Reject leading/trailing '.' and "..": cheap guard against malformed
-    // input even though this never touches a filesystem path —
-    // consistency with is_safe_purge_target's posture in game_mode.cpp.
     if (s.front() == '.' || s.back() == '.') return false;
     if (s.find("..") != std::string_view::npos) return false;
     return true;
 }
 
-// Same shape as looks_like_valid_identifier, but with ':' additionally
-// allowed — every real AppOpsManager op string constant (OPSTR_*, e.g.
-// "android:coarse_location", "android:get_usage_stats") is namespaced with
-// a colon, so a validator that rejects it would make every one of AOSP's
-// own documented op names "malformed". Package/component names never
-// legitimately contain a colon, so looks_like_valid_identifier deliberately
-// stays colon-free for those; this is intentionally a separate function
-// rather than a shared one with a "allow_colon" flag, so each call site's
-// intent is unambiguous at the call site itself.
+// Same, with ':' allowed — AppOps op strings are namespaced ("android:...").
 [[nodiscard]]
-bool looks_like_valid_op_name(std::string_view s) noexcept {
+bool looks_like_valid_op_name(std::string_view s) noexcept
+{
     if (s.empty()) return false;
     for (char c : s) {
-        const bool ok =
-            (c >= 'a' && c <= 'z') ||
-            (c >= 'A' && c <= 'Z') ||
-            (c >= '0' && c <= '9') ||
-            c == '.' || c == '_' || c == '$' || c == ':';
+        const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                        (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '$' || c == ':';
         if (!ok) return false;
     }
     if (s.front() == '.' || s.back() == '.') return false;
@@ -82,272 +58,538 @@ bool looks_like_valid_op_name(std::string_view s) noexcept {
     return true;
 }
 
+// appops mode: allow/ignore/deny/default/foreground or a number. Kept open
+// (new AOSP modes appear) but never able to look like an option ("--user").
+[[nodiscard]]
+bool looks_like_valid_mode(std::string_view s) noexcept
+{
+    if (s.empty() || s.size() > 32U) return false;
+    for (char c : s) {
+        const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                        (c >= '0' && c <= '9') || c == '_';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+void emit(const std::string& msg, bool dry_run)
+{
+    Logger::info(msg);
+    if (dry_run) {
+        std::puts(msg.c_str());
+    }
+}
+
+[[nodiscard]]
+std::vector<std::string> apply_command(const RuleEntry& e)
+{
+    if (e.kind == 'c') {
+        return {"cmd", "package", e.value, e.pkg + "/" + e.target};
+    }
+    return {"cmd", "appops", "set", e.pkg, e.target, e.value};
+}
+
+// Component revert goes back to the manifest default (default-state), not a
+// forced "enabled": a component the manifest ships disabled must stay so.
+[[nodiscard]]
+std::vector<std::string> revert_command(const RuleEntry& e)
+{
+    if (e.kind == 'c') {
+        return {"cmd", "package", "default-state", e.pkg + "/" + e.target};
+    }
+    return {"cmd", "appops", "set", e.pkg, e.target, "default"};
+}
+
+[[nodiscard]]
+std::string describe(const RuleEntry& e)
+{
+    return e.kind == 'c' ? e.pkg + "/" + e.target : e.pkg + " op=" + e.target;
+}
+
+[[nodiscard]]
+bool command_ok(const RuleEntry& e, const ExecResult& r)
+{
+    // `cmd package` prints "new state: ..." and may exit 0 even when the
+    // component was already in that state — both are success.
+    return r.ok() || (e.kind == 'c' && r.stdout_str.find("new state") != std::string::npos);
+}
+
+[[nodiscard]]
+std::optional<std::vector<RuleEntry>> load_journal(std::string_view path)
+{
+    const auto j = load_json(path);
+    if (!j || !j->is_object() || !j->contains("entries") || !(*j)["entries"].is_array()) {
+        return std::nullopt;
+    }
+
+    std::vector<RuleEntry> out;
+    for (const auto& item : (*j)["entries"]) {
+        if (!item.is_object()) continue;
+        RuleEntry e;
+        const std::string k = item.value("k", "");
+        if (k != "c" && k != "o") continue;
+        e.kind = k[0];
+        e.pkg = item.value("p", "");
+        e.target = item.value("t", "");
+        e.value = item.value("a", "");
+        e.tries = item.value("n", 0);
+        if (e.pkg.empty() || e.target.empty() || e.value.empty()) continue;
+        out.push_back(std::move(e));
+    }
+    return out;
+}
+
+[[nodiscard]]
+bool save_journal(std::string_view path, const std::vector<RuleEntry>& entries)
+{
+    Json arr = Json::array();
+    for (const auto& e : entries) {
+        Json o = Json::object();
+        o["k"] = std::string(1, e.kind);
+        o["p"] = e.pkg;
+        o["t"] = e.target;
+        o["a"] = e.value;
+        if (e.tries > 0) o["n"] = e.tries;
+        arr.push_back(std::move(o));
+    }
+    Json root = Json::object();
+    root["v"] = 1;
+    root["entries"] = std::move(arr);
+    return save_json(path, root);
+}
+
+[[nodiscard]]
+bool journal_is_stale(std::string_view path)
+{
+    struct stat st {};
+    const std::string p(path);
+    if (::stat(p.c_str(), &st) != 0) return false;
+    const long long now = static_cast<long long>(std::time(nullptr));
+    const long long mtime = static_cast<long long>(st.st_mtime);
+    return mtime <= now && (now - mtime) > kJournalMaxAgeSec;
+}
+
+// `cmd` services come up a little after boot_completed on slow boots (OTA
+// dexopt etc.). A few seconds of patience avoids baking transient failures
+// into the run; the journal retries whatever still fails.
+void wait_for_package_manager()
+{
+    for (int i = 0; i < kPackageManagerWaitTries; ++i) {
+        if (exec_cmd({"cmd", "package", "path", "android"}, 5).ok()) {
+            return;
+        }
+        ::poll(nullptr, 0, 1000);
+    }
+    Logger::warn("rules: package manager not answering — continuing anyway");
+}
+
+struct Job {
+    RuleEntry entry;
+    bool revert = false;
+    bool noop = false; // nothing to execute (e.g. reverting an "enable" rule)
+};
+
 } // namespace
 
-static void apply_components(const Json& cfg, RulesResult& res, bool dry_run) {
-    if (!cfg.contains("components") || !cfg["components"].is_array()) return;
+std::vector<RuleEntry> desired_entries(const Json& cfg, int* invalid, int* duplicate)
+{
+    std::vector<RuleEntry> out;
+    std::unordered_set<std::string> seen;
+    int bad = 0;
+    int dup = 0;
 
-    struct Entry {
-        std::string target;     // "pkg/component", for logging
-        std::string cmd_action; // "enable" or "disable"
-    };
+    if (cfg.contains("components") && cfg["components"].is_array()) {
+        for (const auto& entry : cfg["components"]) {
+            if (!entry.is_object() || !entry.value("enabled", true)) continue;
 
-    std::vector<Entry> entries;
+            const std::string pkg = entry.value("package", "");
+            const std::string comp = entry.value("component", "");
+            const std::string act = entry.value("action", "disable");
+            if (pkg.empty() || comp.empty()) continue;
+
+            if (!looks_like_valid_identifier(pkg) || !looks_like_valid_identifier(comp)) {
+                Logger::warn("rules: skipping malformed component entry: " + pkg + "/" + comp);
+                ++bad;
+                continue;
+            }
+
+            RuleEntry e;
+            e.kind = 'c';
+            e.pkg = pkg;
+            e.target = comp;
+            e.value = (act == "enable") ? "enable" : "disable";
+            // One target, one desired state: first entry wins.
+            if (!seen.insert(e.tkey()).second) {
+                ++dup;
+                continue;
+            }
+            out.push_back(std::move(e));
+        }
+    }
+
+    if (cfg.contains("appops") && cfg["appops"].is_array()) {
+        for (const auto& entry : cfg["appops"]) {
+            if (!entry.is_object() || !entry.value("enabled", true)) continue;
+
+            const std::string pkg = entry.value("package", "");
+            const std::string mode = entry.value("mode", "ignore");
+            if (pkg.empty() || mode.empty()) continue;
+
+            if (!looks_like_valid_identifier(pkg) || !looks_like_valid_mode(mode)) {
+                Logger::warn("rules: skipping malformed appops entry for " + pkg);
+                ++bad;
+                continue;
+            }
+
+            std::string op;
+            if (entry.contains("op") && entry["op"].is_number_integer()) {
+                const auto v = entry["op"].get<long long>();
+                if (v < 0) {
+                    Logger::warn("rules: skipping negative appops op for " + pkg);
+                    ++bad;
+                    continue;
+                }
+                op = std::to_string(v);
+            } else if (entry.contains("op") && entry["op"].is_string()) {
+                op = entry["op"].get<std::string>();
+                if (!looks_like_valid_op_name(op)) {
+                    Logger::warn("rules: skipping malformed appops op for " + pkg);
+                    ++bad;
+                    continue;
+                }
+            } else {
+                continue;
+            }
+
+            RuleEntry e;
+            e.kind = 'o';
+            e.pkg = pkg;
+            e.target = op;
+            e.value = mode;
+            if (!seen.insert(e.tkey()).second) {
+                ++dup;
+                continue;
+            }
+            out.push_back(std::move(e));
+        }
+    }
+
+    if (invalid != nullptr) *invalid = bad;
+    if (duplicate != nullptr) *duplicate = dup;
+    return out;
+}
+
+RulesPlan plan_rules(const std::vector<RuleEntry>& desired,
+                     const std::vector<RuleEntry>& journal,
+                     bool force)
+{
+    RulesPlan plan;
+
+    std::unordered_set<std::string> journal_keys;
+    journal_keys.reserve(journal.size());
+    for (const auto& j : journal) {
+        journal_keys.insert(j.key());
+    }
+
+    std::unordered_set<std::string> desired_targets;
+    desired_targets.reserve(desired.size());
+    for (const auto& d : desired) {
+        desired_targets.insert(d.tkey());
+        if (!force && journal_keys.count(d.key()) != 0U) {
+            plan.keep.push_back(d);
+        } else {
+            plan.to_apply.push_back(d);
+        }
+    }
+
+    // A journal entry whose target is still desired (maybe with another
+    // value) is handled by to_apply; only vanished targets are reverted.
+    for (const auto& j : journal) {
+        if (desired_targets.count(j.tkey()) == 0U) {
+            plan.to_revert.push_back(j);
+        }
+    }
+    return plan;
+}
+
+namespace {
+
+// Execute reverts+applies as one bounded-concurrency batch. Targets are
+// disjoint between the two sets (plan_rules guarantees it), so ordering
+// inside the batch cannot matter. Fills `ok_flags` (parallel to `jobs`).
+void run_jobs(std::vector<Job>& jobs, std::vector<bool>& ok_flags)
+{
+    ok_flags.assign(jobs.size(), false);
+
     std::vector<std::vector<std::string>> commands;
-    std::unordered_set<std::string> seen; // dedup on "action pkg/component"
-
-    int skipped_invalid = 0;
-    int skipped_duplicate = 0;
-
-    for (auto& entry : cfg["components"]) {
-        if (!entry.value("enabled", true)) continue;
-
-        std::string pkg  = entry.value("package",   "");
-        std::string comp = entry.value("component",  "");
-        std::string act  = entry.value("action",    "disable");
-
-        if (pkg.empty() || comp.empty()) continue;
-
-        if (!looks_like_valid_identifier(pkg) ||
-            !looks_like_valid_identifier(comp)) {
-            Logger::warn("rules: skipping malformed component entry: " +
-                         pkg + "/" + comp);
-            ++skipped_invalid;
+    std::vector<size_t> job_of_command;
+    for (size_t i = 0; i < jobs.size(); ++i) {
+        if (jobs[i].noop) {
+            ok_flags[i] = true;
             continue;
         }
-
-        std::string cmd_action = (act == "enable") ? "enable" : "disable";
-        std::string target = pkg + "/" + comp;
-
-        const std::string dedup_key = cmd_action + " " + target;
-        if (!seen.insert(dedup_key).second) {
-            ++skipped_duplicate;
-            continue;
-        }
-
-        entries.push_back({target, cmd_action});
-        commands.push_back({"cmd", "package", cmd_action, target});
+        commands.push_back(jobs[i].revert ? revert_command(jobs[i].entry)
+                                          : apply_command(jobs[i].entry));
+        job_of_command.push_back(i);
     }
-
-    if (skipped_invalid > 0) {
-        Logger::warn("rules: " + std::to_string(skipped_invalid) +
-                     " component entries skipped (malformed)");
-    }
-    if (skipped_duplicate > 0) {
-        Logger::info("rules: " + std::to_string(skipped_duplicate) +
-                     " duplicate component entries skipped");
-    }
-
     if (commands.empty()) return;
 
-    if (dry_run) {
-        Logger::info("rules: [dry-run] would apply " +
-                     std::to_string(commands.size()) + " component change(s)");
-        for (const auto& e : entries) {
-            Logger::info("rules: [dry-run] cmd package " + e.cmd_action +
-                         " " + e.target);
+    const auto results = exec_batch(commands);
+    std::vector<size_t> fallback_jobs;
+    for (size_t c = 0; c < results.size(); ++c) {
+        const size_t i = job_of_command[c];
+        if (command_ok(jobs[i].entry, results[c])) {
+            ok_flags[i] = true;
+        } else if (jobs[i].revert && jobs[i].entry.kind == 'c') {
+            fallback_jobs.push_back(i); // ROM without default-state: try enable
         }
-        res.components_ok += static_cast<int>(entries.size());
-        return;
     }
 
-    Logger::info("rules: applying " + std::to_string(commands.size()) +
-                 " component change(s)");
-
-    auto results = exec_batch(commands);
-
-    for (size_t i = 0; i < results.size(); ++i) {
-        const auto& r = results[i];
-        const auto& e = entries[i];
-
-        // Android returns exit 0 and prints "new state: disabled" or similar
-        // even if already disabled — treat both as success
-        bool ok = r.ok() || r.stdout_str.find("new state") != std::string::npos;
-        if (ok) {
-            res.components_ok++;
-        } else {
-            Logger::warn("rules: " + e.cmd_action + " failed: " + e.target);
-            res.failed++;
+    if (!fallback_jobs.empty()) {
+        std::vector<std::vector<std::string>> retry;
+        for (const size_t i : fallback_jobs) {
+            retry.push_back({"cmd", "package", "enable", jobs[i].entry.pkg + "/" + jobs[i].entry.target});
+        }
+        const auto rr = exec_batch(retry);
+        for (size_t k = 0; k < rr.size(); ++k) {
+            if (command_ok(jobs[fallback_jobs[k]].entry, rr[k])) {
+                ok_flags[fallback_jobs[k]] = true;
+            }
         }
     }
 }
 
-// Same batching rationale as apply_components — `cmd appops set` is one
-// package+op per call, no batch form, fired through exec_batch for bounded
-// concurrency instead of a strictly sequential fork loop.
-static void apply_appops(const Json& cfg, RulesResult& res, bool dry_run) {
-    if (!cfg.contains("appops") || !cfg["appops"].is_array()) return;
-
-    struct Entry {
-        std::string pkg;
-        std::string op;
-        std::string mode;
-    };
-
-    std::vector<Entry> entries;
-    std::vector<std::vector<std::string>> commands;
-    std::unordered_set<std::string> seen; // dedup on "pkg op"
-
-    int skipped_invalid = 0;
-    int skipped_duplicate = 0;
-
-    // appops mode is a small closed set in practice — allow/ignore/deny/
-    // default — but Android's `cmd appops set` itself validates this, so
-    // we only guard against obviously-wrong types here (op must resolve to
-    // a plain non-negative integer string; mode/pkg must be sane
-    // identifiers/words). This is intentionally permissive on `mode` since
-    // AOSP has added new modes across versions and hardcoding the set here
-    // would just bitrot.
-    for (auto& entry : cfg["appops"]) {
-        if (!entry.value("enabled", true)) continue;
-
-        std::string pkg  = entry.value("package", "");
-        std::string mode = entry.value("mode",    "ignore");
-        if (pkg.empty() || mode.empty()) continue;
-
-        if (!looks_like_valid_identifier(pkg)) {
-            Logger::warn("rules: skipping malformed appops package: " + pkg);
-            ++skipped_invalid;
-            continue;
-        }
-
-        std::string op;
-        if (entry.contains("op") && entry["op"].is_number_integer()) {
-            const auto op_value = entry["op"].get<long long>();
-            if (op_value < 0) {
-                Logger::warn("rules: skipping negative appops op for " + pkg);
-                ++skipped_invalid;
-                continue;
-            }
-            op = std::to_string(op_value);
-        } else if (entry.contains("op") && entry["op"].is_string()) {
-            op = entry["op"].get<std::string>();
-            if (!looks_like_valid_op_name(op)) {
-                Logger::warn("rules: skipping malformed appops op for " + pkg);
-                ++skipped_invalid;
-                continue;
-            }
-        } else {
-            continue;
-        }
-
-        const std::string dedup_key = pkg + " " + op;
-        if (!seen.insert(dedup_key).second) {
-            ++skipped_duplicate;
-            continue;
-        }
-
-        entries.push_back({pkg, op, mode});
-        commands.push_back({"cmd", "appops", "set", pkg, op, mode});
-    }
-
-    if (skipped_invalid > 0) {
-        Logger::warn("rules: " + std::to_string(skipped_invalid) +
-                     " appops entries skipped (malformed)");
-    }
-    if (skipped_duplicate > 0) {
-        Logger::info("rules: " + std::to_string(skipped_duplicate) +
-                     " duplicate appops entries skipped");
-    }
-
-    if (commands.empty()) return;
-
-    if (dry_run) {
-        Logger::info("rules: [dry-run] would apply " +
-                     std::to_string(commands.size()) + " appops change(s)");
-        for (const auto& e : entries) {
-            Logger::info("rules: [dry-run] cmd appops set " + e.pkg +
-                         " " + e.op + " " + e.mode);
-        }
-        res.appops_ok += static_cast<int>(entries.size());
-        return;
-    }
-
-    Logger::info("rules: applying " + std::to_string(commands.size()) +
-                 " appops change(s)");
-
-    auto results = exec_batch(commands);
-
-    for (size_t i = 0; i < results.size(); ++i) {
-        const auto& r = results[i];
-        const auto& e = entries[i];
-
-        if (r.ok()) {
-            res.appops_ok++;
-        } else {
-            Logger::warn("rules: appops failed: " + e.pkg + " op=" + e.op);
-            res.failed++;
-        }
-    }
-}
+} // namespace
 
 RulesResult apply_rules(
     const Json& cfg,
     std::string_view hash_cache_path,
+    std::string_view journal_path,
     bool force,
     bool dry_run) noexcept
 {
     RulesResult res;
 
     try {
-        // Require explicit source path — avoids ambiguous fallback behaviour
         if (!cfg.contains("_source_path") || !cfg["_source_path"].is_string()) {
             Logger::err("rules: _source_path missing — cannot hash, aborting");
+            ++res.failed;
             return res;
         }
 
-        std::string src_path = cfg["_source_path"].get<std::string>();
+        const std::string src_path = cfg["_source_path"].get<std::string>();
         const auto current_hash = hashutil::hash_file(src_path);
-
         if (!current_hash) {
             Logger::err("rules: cannot hash " + src_path + " — file missing or unreadable");
+            ++res.failed;
             return res;
         }
 
-        // dry-run never consults or writes the hash cache: it's a preview
-        // tool, not a real apply pass, and must always show the full
-        // would-be effect of the current config regardless of whether it
-        // "changed" since the last real apply.
-        if (!force && !dry_run) {
+        auto journal_opt = load_journal(journal_path);
+        const bool have_journal = journal_opt.has_value();
+        std::vector<RuleEntry> journal = journal_opt.value_or(std::vector<RuleEntry>{});
+
+        if (!force && have_journal && journal_is_stale(journal_path)) {
+            Logger::info("rules: journal older than 7 days — full re-apply");
+            force = true;
+        }
+
+        // Fast path: same rules.json as the last fully-successful pass and a
+        // journal that matches it. Costs one hash + one small file read.
+        if (!force && !dry_run && have_journal) {
             const auto saved = hashutil::read_hash_cache(hash_cache_path);
             if (saved && *saved == *current_hash) {
                 Logger::info("rules: unchanged, skipping");
+                res.skipped = true;
                 return res;
             }
         }
 
-        // Note: this hash guard covers components + appops together — both
-        // are persistent Android-side state (PackageManager's
-        // enabled/disabled flag, and appops mode overrides) that survive
-        // reboot on their own, so re-applying when rules.json hasn't
-        // changed would just be redundant binder calls. This is distinct
-        // from game_mode's downscale/log-cleanup, which Android resets
-        // every boot and therefore always re-applies regardless of hash —
-        // see apply_game_mode in game_mode.cpp.
-        Logger::info(dry_run ? "rules: dry-run..." : "rules: applying...");
-        apply_components(cfg, res, dry_run);
-        apply_appops(cfg, res, dry_run);
+        int invalid = 0;
+        int duplicate = 0;
+        const auto desired = desired_entries(cfg, &invalid, &duplicate);
+        if (invalid > 0) {
+            Logger::warn("rules: " + std::to_string(invalid) + " entries skipped (malformed)");
+        }
+        if (duplicate > 0) {
+            Logger::info("rules: " + std::to_string(duplicate) + " duplicate entries skipped");
+        }
+
+        const RulesPlan plan = plan_rules(desired, journal, force);
+        res.unchanged = static_cast<int>(plan.keep.size());
 
         if (dry_run) {
-            Logger::info("rules: [dry-run] done — would-apply components=" +
-                         std::to_string(res.components_ok) +
-                         " appops=" + std::to_string(res.appops_ok) +
-                         " invalid=" + std::to_string(res.failed));
+            emit("rules: [dry-run] " + std::to_string(plan.to_apply.size()) + " to apply, " +
+                     std::to_string(plan.to_revert.size()) + " to revert, " +
+                     std::to_string(plan.keep.size()) + " already applied",
+                 true);
+            for (const auto& e : plan.to_apply) {
+                emit(std::string("rules: [dry-run] ") +
+                         (e.kind == 'c' ? "cmd package " + e.value + " " + e.pkg + "/" + e.target
+                                        : "cmd appops set " + e.pkg + " " + e.target + " " + e.value),
+                     true);
+                (e.kind == 'c' ? res.components_ok : res.appops_ok)++;
+            }
+            for (const auto& e : plan.to_revert) {
+                emit("rules: [dry-run] revert " + describe(e), true);
+                ++res.reverted;
+            }
             return res;
         }
 
-        // Save hash after full pass — even partial success is recorded
-        // so next boot skips if config still same. Atomic: tmp write + fsync + rename.
-        if (!hashutil::write_hash_cache_atomic(hash_cache_path, *current_hash)) {
-            Logger::warn("rules: failed to persist hash cache — next boot will re-apply");
+        if (plan.to_apply.empty() && plan.to_revert.empty()) {
+            // Only the file content changed (notes, disabled-but-never-applied
+            // entries, ...): record it so the next boot takes the fast path.
+            if (!have_journal || journal.size() != plan.keep.size()) {
+                if (!save_journal(journal_path, plan.keep)) {
+                    Logger::warn("rules: failed to persist journal");
+                }
+            }
+            if (!hashutil::write_hash_cache_atomic(hash_cache_path, *current_hash)) {
+                Logger::warn("rules: failed to persist hash cache");
+            }
+            Logger::info("rules: nothing to change (" + std::to_string(plan.keep.size()) +
+                         " already applied)");
+            return res;
+        }
+
+        Logger::info("rules: applying " + std::to_string(plan.to_apply.size()) + ", reverting " +
+                     std::to_string(plan.to_revert.size()));
+        wait_for_package_manager();
+
+        std::vector<Job> jobs;
+        jobs.reserve(plan.to_apply.size() + plan.to_revert.size());
+        for (const auto& e : plan.to_revert) {
+            Job j;
+            j.entry = e;
+            j.revert = true;
+            j.noop = (e.kind == 'c' && e.value == "enable"); // nothing to undo
+            jobs.push_back(std::move(j));
+        }
+        for (const auto& e : plan.to_apply) {
+            Job j;
+            j.entry = e;
+            jobs.push_back(std::move(j));
+        }
+
+        std::vector<bool> ok;
+        run_jobs(jobs, ok);
+
+        std::vector<RuleEntry> new_journal = plan.keep;
+        int revert_failed = 0;
+        for (size_t i = 0; i < jobs.size(); ++i) {
+            const auto& job = jobs[i];
+            if (job.revert) {
+                if (ok[i]) {
+                    ++res.reverted;
+                } else {
+                    ++res.failed;
+                    ++revert_failed;
+                    Logger::warn("rules: revert failed: " + describe(job.entry));
+                    RuleEntry again = job.entry;
+                    if (++again.tries < kMaxRevertTries) {
+                        new_journal.push_back(std::move(again));
+                    } else {
+                        Logger::warn("rules: giving up reverting " + describe(job.entry));
+                    }
+                }
+            } else if (ok[i]) {
+                (job.entry.kind == 'c' ? res.components_ok : res.appops_ok)++;
+                new_journal.push_back(job.entry);
+            } else {
+                ++res.failed;
+                Logger::warn("rules: " + job.entry.value + " failed: " + describe(job.entry));
+            }
+        }
+
+        if (!save_journal(journal_path, new_journal)) {
+            Logger::warn("rules: failed to persist journal — next run will redo this pass");
+        }
+
+        // The hash fast path is only valid after a pass with no failures:
+        // a failed entry must be retried on the next run, not remembered.
+        if (res.failed == 0) {
+            if (!hashutil::write_hash_cache_atomic(hash_cache_path, *current_hash)) {
+                Logger::warn("rules: failed to persist hash cache — next boot will re-check");
+            }
+        } else {
+            Logger::warn("rules: " + std::to_string(res.failed) +
+                         " failure(s) — hash not saved, failed entries retried next run");
         }
 
         Logger::info("rules: done — components=" + std::to_string(res.components_ok) +
                      " appops=" + std::to_string(res.appops_ok) +
+                     " reverted=" + std::to_string(res.reverted) +
+                     " kept=" + std::to_string(res.unchanged) +
                      " failed=" + std::to_string(res.failed));
+        static_cast<void>(revert_failed);
         return res;
     } catch (...) {
         Logger::err("rules: unexpected exception during apply — aborting this pass");
+        ++res.failed;
+        return res;
+    }
+}
+
+RulesResult revert_rules(
+    std::string_view journal_path,
+    std::string_view hash_cache_path,
+    bool dry_run) noexcept
+{
+    RulesResult res;
+
+    try {
+        const auto journal_opt = load_journal(journal_path);
+        if (!journal_opt || journal_opt->empty()) {
+            emit("rules: nothing to revert (no journal)", dry_run);
+            return res;
+        }
+
+        std::vector<Job> jobs;
+        for (const auto& e : *journal_opt) {
+            Job j;
+            j.entry = e;
+            j.revert = true;
+            j.noop = (e.kind == 'c' && e.value == "enable");
+            jobs.push_back(std::move(j));
+        }
+
+        if (dry_run) {
+            for (const auto& j : jobs) {
+                emit("rules: [dry-run] revert " + describe(j.entry), true);
+                ++res.reverted;
+            }
+            return res;
+        }
+
+        wait_for_package_manager();
+        std::vector<bool> ok;
+        run_jobs(jobs, ok);
+
+        std::vector<RuleEntry> remaining;
+        for (size_t i = 0; i < jobs.size(); ++i) {
+            if (ok[i]) {
+                ++res.reverted;
+            } else {
+                ++res.failed;
+                RuleEntry again = jobs[i].entry;
+                if (++again.tries < kMaxRevertTries) remaining.push_back(std::move(again));
+            }
+        }
+
+        if (!save_journal(journal_path, remaining)) {
+            Logger::warn("rules: failed to persist journal after revert");
+        }
+        // Forget the hash: re-enabling the module must re-apply from scratch.
+        const std::string hp(hash_cache_path);
+        static_cast<void>(::unlink(hp.c_str()));
+
+        Logger::info("rules: reverted=" + std::to_string(res.reverted) +
+                     " failed=" + std::to_string(res.failed));
+        return res;
+    } catch (...) {
+        Logger::err("rules: unexpected exception during revert");
+        ++res.failed;
         return res;
     }
 }

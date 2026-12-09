@@ -93,6 +93,7 @@
 
 <script setup>
 import { ref, computed, onMounted } from 'vue'
+import { describeApply } from '@/helpers/bridge'
 import { useIoStore } from '@/stores/io'
 import LoadingSpinner from '@/components/ui/LoadingSpinner.vue'
 import Skeleton from '@/components/ui/Skeleton.vue'
@@ -117,7 +118,6 @@ function showToast(msg) {
 onMounted(() => store.load())
 
 async function saveAndApply() {
-  const { errno, stderr } = await store.saveAndApply()
-  showToast(errno === 0 ? 'I/O config applied ✓' : `Error: ${stderr}`)
+  showToast(describeApply(await store.saveAndApply(), 'I/O config applied ✓'))
 }
 </script>

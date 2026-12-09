@@ -9,6 +9,9 @@
 #include <chrono>
 #include <cstring>
 #include <set>
+#include <span>
+#include <string_view>
+#include <vector>
 
 #include <fcntl.h>
 #include <poll.h>
@@ -29,80 +32,11 @@ constexpr Family kFamilies[] = {{"iptables", "iptables-restore"}, {"ip6tables", 
 int run_with_stdin(const std::vector<std::string>& argv, std::string_view input,
                    std::string& out, int timeout_sec)
 {
-    out.clear();
-    int in_p[2];
-    int out_p[2];
-    if (::pipe2(in_p, O_CLOEXEC) != 0) return -1;
-    if (::pipe2(out_p, O_CLOEXEC) != 0) {
-        ::close(in_p[0]); ::close(in_p[1]);
-        return -1;
-    }
-
-    std::vector<char*> args;
-    args.reserve(argv.size() + 1U);
-    for (const auto& a : argv) args.push_back(const_cast<char*>(a.c_str()));
-    args.push_back(nullptr);
-
-    const pid_t pid = ::fork();
-    if (pid < 0) {
-        for (int fd : {in_p[0], in_p[1], out_p[0], out_p[1]}) ::close(fd);
-        return -1;
-    }
-    if (pid == 0) {
-        ::dup2(in_p[0], STDIN_FILENO);
-        ::dup2(out_p[1], STDOUT_FILENO);
-        ::dup2(out_p[1], STDERR_FILENO);
-        ::execvp(args[0], args.data());
-        _exit(127);
-    }
-
-    ::close(in_p[0]);
-    ::close(out_p[1]);
-
-    // A dead child must not kill us with SIGPIPE while we feed it.
-    struct sigaction ign{}, old{};
-    ign.sa_handler = SIG_IGN;
-    sigemptyset(&ign.sa_mask);
-    ::sigaction(SIGPIPE, &ign, &old);
-
-    std::size_t off = 0;
-    while (off < input.size()) {
-        const ssize_t n = ::write(in_p[1], input.data() + off, input.size() - off);
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            break;
-        }
-        off += static_cast<std::size_t>(n);
-    }
-    ::close(in_p[1]);
-    ::sigaction(SIGPIPE, &old, nullptr);
-
-    using clock = std::chrono::steady_clock;
-    const auto deadline = clock::now() + std::chrono::seconds(timeout_sec);
-    char buf[512];
-    for (;;) {
-        const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - clock::now()).count();
-        if (left <= 0) {
-            ::kill(pid, SIGKILL);
-            break;
-        }
-        pollfd pfd{out_p[0], POLLIN, 0};
-        const int rc = ::poll(&pfd, 1, static_cast<int>(left));
-        if (rc < 0 && errno == EINTR) continue;
-        if (rc <= 0) continue;
-        const ssize_t n = ::read(out_p[0], buf, sizeof(buf));
-        if (n > 0) {
-            if (out.size() < 1024U) out.append(buf, static_cast<std::size_t>(n));
-        } else if (n == 0 || errno != EINTR) {
-            break;
-        }
-    }
-    ::close(out_p[0]);
-
-    int status = 0;
-    while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {
-    }
-    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+    std::vector<std::string_view> views(argv.begin(), argv.end());
+    ExecResult r = exec_cmd_stdin(
+        std::span<const std::string_view>(views), input, std::chrono::seconds(timeout_sec));
+    out = r.stdout_str.size() > 1024U ? r.stdout_str.substr(0, 1024U) : std::move(r.stdout_str);
+    return r.exit_code;
 }
 
 // `iptables-restore --noflush`: a chain declared with ':' is replaced
@@ -129,12 +63,14 @@ bool ipt(const Family& fam, std::initializer_list<std::string_view> args)
     return exec_cmd(std::span<const std::string_view>(argv), std::chrono::seconds(5)).ok();
 }
 
-void ensure_jump(const Family& fam, std::string_view table, std::string_view chain)
+// True when OUTPUT jumps to `chain` afterwards. False means the chain itself
+// is gone (netd rebuilt the table), so the jump cannot be inserted either.
+bool ensure_jump(const Family& fam, std::string_view table, std::string_view chain)
 {
     if (ipt(fam, {"-t", table, "-C", "OUTPUT", "-j", chain})) {
-        return;
+        return true;
     }
-    static_cast<void>(ipt(fam, {"-t", table, "-I", "OUTPUT", "1", "-j", chain}));
+    return ipt(fam, {"-t", table, "-I", "OUTPUT", "1", "-j", chain});
 }
 
 void drop_chain(const Family& fam, std::string_view table, std::string_view chain)
@@ -227,15 +163,26 @@ RulesState TrafficRules::apply(const std::vector<unsigned>& boost_uids,
     return state_;
 }
 
-void TrafficRules::reassert()
+bool TrafficRules::reassert()
 {
     if (!state_.active) {
-        return;
+        return true;
     }
+    bool intact = true;
     for (const auto& fam : kFamilies) {
-        if (!last_qos_.empty()) ensure_jump(fam, "mangle", kQosChain);
-        if (!last_jail_.empty()) ensure_jump(fam, "filter", kJailChain);
+        if (!last_qos_.empty() && !ensure_jump(fam, "mangle", kQosChain)) {
+            last_qos_.clear();   // forget the memo: apply() must rebuild the chain
+            intact = false;
+        }
+        if (!last_jail_.empty() && !ensure_jump(fam, "filter", kJailChain)) {
+            last_jail_.clear();
+            intact = false;
+        }
     }
+    if (!intact) {
+        Logger::warn("yay_net: traffic-rule chains vanished (netd rebuilt iptables?) — rebuilding");
+    }
+    return intact;
 }
 
 void TrafficRules::teardown()

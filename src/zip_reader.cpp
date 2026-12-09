@@ -1,5 +1,6 @@
 #include "zip_reader.h"
 #include "logger.h"
+#include "sys_util.h"
 
 #include <array>
 #include <cerrno>
@@ -16,41 +17,7 @@ namespace zip {
 
 namespace {
 
-// ─── RAII fd wrapper (local copy — see hash_util.cpp for the sibling one;
-// kept separate to avoid cross-TU coupling to that file's anonymous
-// namespace type). ───────────────────────────────────────────────────────
-class FileDescriptor {
-public:
-    explicit FileDescriptor(int fd = -1) noexcept : fd_(fd) {}
-    FileDescriptor(const FileDescriptor&) = delete;
-    FileDescriptor& operator=(const FileDescriptor&) = delete;
-    FileDescriptor(FileDescriptor&& other) noexcept : fd_(other.release()) {}
-    FileDescriptor& operator=(FileDescriptor&& other) noexcept
-    {
-        if (this != &other) reset(other.release());
-        return *this;
-    }
-    ~FileDescriptor() noexcept { reset(); }
-
-    [[nodiscard]] int get() const noexcept { return fd_; }
-    [[nodiscard]] bool valid() const noexcept { return fd_ >= 0; }
-
-    int release() noexcept
-    {
-        int f = fd_;
-        fd_ = -1;
-        return f;
-    }
-
-    void reset(int fd = -1) noexcept
-    {
-        if (fd_ >= 0) ::close(fd_);
-        fd_ = fd;
-    }
-
-private:
-    int fd_;
-};
+using sysutil::FileDescriptor;
 
 // ─── ZIP on-disk structures (little-endian, packed) ─────────────────────
 // Signatures and layouts per the ZIP APPNOTE.TXT spec. Only the fields we

@@ -166,18 +166,39 @@ bool is_wan_iface(std::string_view name) noexcept
 std::string classify_app(std::string_view pkg)
 {
     const std::string p = lower(pkg);
+    // Distinctive names match anywhere in the package id. Short/ambiguous ones
+    // ("viu", "edge", "opera") only match a whole dot-separated segment, so
+    // "com.google.android.packageinstaller" is no longer "social" ("insta")
+    // and "...program..." no longer "gram".
     static constexpr std::string_view kStreaming[] = {
-        "tube", "netflix", "twitch", "disney", "hulu", "spotify", "bilibili", "viu", "iqiyi", "music",
+        "youtube", "netflix", "twitch", "disney", "hulu", "spotify", "bilibili", "iqiyi", "music",
     };
+    static constexpr std::string_view kStreamingSeg[] = {"viu", "tube"};
     static constexpr std::string_view kBrowsing[] = {
-        "chrome", "firefox", "opera", "edge", "brave", "ucbrowser",
+        "chrome", "firefox", "brave", "ucbrowser",
     };
+    static constexpr std::string_view kBrowsingSeg[] = {"opera", "edge", "emmx"};
     static constexpr std::string_view kSocial[] = {
-        "whatsapp", "insta", "facebook", "twitter", "tiktok", "gram", "snap", "reddit",
+        "whatsapp", "instagram", "facebook", "twitter", "tiktok", "telegram", "snapchat", "reddit",
     };
-    for (const auto k : kStreaming) if (contains(p, k)) return "streaming";
-    for (const auto k : kBrowsing)  if (contains(p, k)) return "browsing";
-    for (const auto k : kSocial)    if (contains(p, k)) return "social";
+
+    const auto segment = [&](std::string_view seg) {
+        std::size_t pos = 0;
+        while (pos <= p.size()) {
+            const auto dot = p.find('.', pos);
+            const auto end = dot == std::string::npos ? p.size() : dot;
+            if (std::string_view(p).substr(pos, end - pos) == seg) return true;
+            if (dot == std::string::npos) break;
+            pos = dot + 1U;
+        }
+        return false;
+    };
+
+    for (const auto k : kStreaming)    if (contains(p, k)) return "streaming";
+    for (const auto k : kStreamingSeg) if (segment(k))     return "streaming";
+    for (const auto k : kBrowsing)     if (contains(p, k)) return "browsing";
+    for (const auto k : kBrowsingSeg)  if (segment(k))     return "browsing";
+    for (const auto k : kSocial)       if (contains(p, k)) return "social";
     return {};
 }
 

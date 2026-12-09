@@ -1,5 +1,6 @@
 #include "json_config.h"
 #include "logger.h"
+#include "sys_util.h"
 
 #include <cerrno>
 #include <cstdio>
@@ -14,95 +15,8 @@ namespace {
 constexpr size_t kMaxJsonBytes = 4U * 1024U * 1024U; // 4 MB sanity cap
 constexpr mode_t kJsonFileMode = 0600;
 
-// RAII fd wrapper — identical contract to the one in hash_util.cpp /
-// exec_util.cpp / logger.cpp. Kept as a local copy (header-only project,
-// no shared internal target) rather than introducing a cross-TU dependency.
-class FileDescriptor {
-public:
-    explicit FileDescriptor(int fd = -1) noexcept
-        : fd_(fd)
-    {
-    }
-
-    FileDescriptor(const FileDescriptor&) = delete;
-    FileDescriptor& operator=(const FileDescriptor&) = delete;
-
-    FileDescriptor(FileDescriptor&& other) noexcept
-        : fd_(other.release())
-    {
-    }
-
-    FileDescriptor& operator=(FileDescriptor&& other) noexcept
-    {
-        if (this != &other) {
-            reset(other.release());
-        }
-        return *this;
-    }
-
-    ~FileDescriptor() noexcept
-    {
-        reset();
-    }
-
-    [[nodiscard]]
-    int get() const noexcept
-    {
-        return fd_;
-    }
-
-    [[nodiscard]]
-    bool valid() const noexcept
-    {
-        return fd_ >= 0;
-    }
-
-    [[nodiscard]]
-    int release() noexcept
-    {
-        const int fd = fd_;
-        fd_ = -1;
-        return fd;
-    }
-
-    void reset(int fd = -1) noexcept
-    {
-        if (fd_ >= 0) {
-            while (::close(fd_) < 0 && errno == EINTR) {
-            }
-        }
-        fd_ = fd;
-    }
-
-private:
-    int fd_;
-};
-
-[[nodiscard]]
-bool write_all(int fd, std::string_view value) noexcept
-{
-    const auto* data = value.data();
-    size_t remaining = value.size();
-
-    while (remaining > 0U) {
-        const auto written = ::write(fd, data, remaining);
-        if (written < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            return false;
-        }
-        if (written == 0) {
-            return false;
-        }
-
-        const auto written_size = static_cast<size_t>(written);
-        data += written_size;
-        remaining -= written_size;
-    }
-
-    return true;
-}
+using sysutil::FileDescriptor;
+using sysutil::write_all;
 
 [[nodiscard]]
 bool set_error(std::string* error_out, std::string msg) noexcept
@@ -311,6 +225,17 @@ bool save_json(std::string_view path, const Json& j) noexcept
         if (::rename(tmp_path.c_str(), owned_path.c_str()) != 0) {
             ::unlink(tmp_path.c_str());
             return false;
+        }
+
+        // Best-effort: persist the rename itself (directory entry) so a power
+        // loss right after a save can't resurrect the old file.
+        const auto slash = owned_path.find_last_of('/');
+        if (slash != std::string::npos) {
+            const std::string dir = slash == 0U ? "/" : owned_path.substr(0, slash);
+            FileDescriptor dfd(::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+            if (dfd.valid()) {
+                static_cast<void>(::fsync(dfd.get()));
+            }
         }
 
         return true;

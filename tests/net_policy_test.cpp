@@ -76,6 +76,14 @@ void test_profiles()
     CHECK(classify_app("com.instagram.android") == "social");
     CHECK(classify_app("com.whatsapp") == "social");
     CHECK(classify_app("com.example.calculator") == "");
+    // Regressions: substring matches that used to misfire.
+    CHECK(classify_app("com.google.android.packageinstaller") == "");   // "insta"
+    CHECK(classify_app("com.example.programmer") == "");                // "gram"
+    CHECK(classify_app("com.qualcomm.snapdragon.tool") == "");          // "snap"
+    CHECK(classify_app("com.snapchat.android") == "social");
+    CHECK(classify_app("org.telegram.messenger") == "social");
+    CHECK(classify_app("com.opera.browser") == "browsing");
+    CHECK(classify_app("com.example.operator") == "");
 
     CHECK(profile_for_app(cfg, "com.whatsapp", false) == "social");
     CHECK(profile_for_app(cfg, "com.whatsapp", true) == "game");           // game beats category
@@ -190,7 +198,7 @@ void test_presets()
 {
     CHECK(all_presets().size() == 6U);
     for (const Preset& p : all_presets()) {
-        CHECK(p.count == 42U);
+        CHECK(p.count == 41U);
         for (std::size_t i = 0; i < p.count; ++i) CHECK(!p.knobs[i].key.empty() && !p.knobs[i].value.empty());
     }
     CHECK(find_preset("browsing") == find_preset("social"));

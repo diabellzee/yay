@@ -37,7 +37,7 @@ export const useGamesStore = defineStore('games', () => {
     saving.value = true
     try {
       await writeConfig('game_config.json', {
-        _comment: 'yay game mode config. downscale: 0.0-1.0 (1.0 = native res).',
+        _comment: 'yay game mode config. downscale: 0.5, 0.6, 0.7, 0.8, 0.9 or "disable" (native resolution).',
         version: 1,
         games: games.value,
       })

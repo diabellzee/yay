@@ -7,6 +7,16 @@ YAY_DATA="/data/adb/yay"
 CFG_DIR="$YAY_DATA/config"
 CACHE_DIR="$YAY_DATA/cache"
 
+# yay targets Android 12+ (GameManager / cmd game, Settings keys) on arm64.
+SDK="$(getprop ro.build.version.sdk)"
+if [ "${SDK:-0}" -lt 31 ] 2>/dev/null; then
+    abort "! yay needs Android 12 (SDK 31) or newer — found SDK ${SDK}"
+fi
+case "$(getprop ro.product.cpu.abilist)" in
+    *arm64-v8a*) ;;
+    *) abort "! yay ships arm64-v8a binaries only" ;;
+esac
+
 ui_print "- yay: setting up data directories..."
 mkdir -p "$CFG_DIR" "$CACHE_DIR"
 chmod 700 "$YAY_DATA" "$CFG_DIR" "$CACHE_DIR"
@@ -30,6 +40,9 @@ if [ -f /data/adb/modules/yay/enable_watch ]; then
     touch "$YAY_DATA/enable_watch"
     ui_print "  watcher: kept enabled (flag migrated)"
 fi
+
+# Boot properties come from system.prop (loaded by the root solution itself).
+chmod 644 "$MODDIR/system.prop" 2>/dev/null
 
 # Mark binaries as executable
 chmod 755 "$MODDIR/bin/yay_apply"

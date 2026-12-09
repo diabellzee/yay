@@ -1,248 +1,223 @@
 #include "exec_util.h"
-
 #include "logger.h"
+#include "sys_util.h"
 
 #include <algorithm>
-#include <array>
 #include <cerrno>
 #include <csignal>
 #include <cstring>
 #include <fcntl.h>
+#include <optional>
 #include <poll.h>
 #include <string>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <utility>
 #include <vector>
 
 namespace {
 
+using sysutil::FileDescriptor;
+using Clock = std::chrono::steady_clock;
+
+constexpr size_t kReadBufferSize = 8192U;
+constexpr size_t kSysfsReadBufferSize = 1024U;
 constexpr std::chrono::milliseconds kPollInterval{200};
-constexpr size_t kReadBufferSize = 512U;
-constexpr size_t kSysfsReadBufferSize = 256U;
+constexpr int kMaxReadsPerDrain = 64; // fairness: don't starve the deadline check
 
-class FileDescriptor {
-public:
-    explicit FileDescriptor(int fd = -1) noexcept
-        : fd_(fd)
-    {
-    }
-
-    FileDescriptor(const FileDescriptor&) = delete;
-    FileDescriptor& operator=(const FileDescriptor&) = delete;
-
-    FileDescriptor(FileDescriptor&& other) noexcept
-        : fd_(other.release())
-    {
-    }
-
-    FileDescriptor& operator=(FileDescriptor&& other) noexcept
-    {
-        if (this != &other) {
-            reset(other.release());
-        }
-        return *this;
-    }
-
-    ~FileDescriptor() noexcept
-    {
-        reset();
-    }
-
-    [[nodiscard]]
-    int get() const noexcept
-    {
-        return fd_;
-    }
-
-    [[nodiscard]]
-    bool valid() const noexcept
-    {
-        return fd_ >= 0;
-    }
-
-    [[nodiscard]]
-    int release() noexcept
-    {
-        const int fd = fd_;
-        fd_ = -1;
-        return fd;
-    }
-
-    void reset(int fd = -1) noexcept
-    {
-        if (fd_ >= 0) {
-            while (::close(fd_) < 0 && errno == EINTR) {
-            }
-        }
-        fd_ = fd;
-    }
-
-private:
-    int fd_;
-};
+// ─── process plumbing ────────────────────────────────────────────────────
 
 [[nodiscard]]
-bool write_all(int fd, std::string_view value) noexcept
+bool set_nonblocking(int fd) noexcept
 {
-    const auto* data = value.data();
-    size_t remaining = value.size();
-
-    while (remaining > 0U) {
-        const auto written = ::write(fd, data, remaining);
-        if (written < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            return false;
-        }
-        if (written == 0) {
-            return false;
-        }
-
-        const auto written_size = static_cast<size_t>(written);
-        data += written_size;
-        remaining -= written_size;
-    }
-
-    return true;
+    const int flags = ::fcntl(fd, F_GETFL);
+    return flags >= 0 && ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0;
 }
 
 [[nodiscard]]
 std::vector<std::string> own_args(std::span<const std::string_view> argv)
 {
-    std::vector<std::string> owned;
-    owned.reserve(argv.size());
-
-    for (const auto arg : argv) {
-        owned.emplace_back(arg);
+    std::vector<std::string> out;
+    out.reserve(argv.size());
+    for (const auto a : argv) {
+        out.emplace_back(a);
     }
-
-    return owned;
+    return out;
 }
 
-[[nodiscard]]
-std::vector<char*> make_argv(std::vector<std::string>& argv)
+// Runs in the forked child: only async-signal-safe calls, never returns.
+[[noreturn]]
+void run_child(int stdin_fd, int out_wr, char* const* argv) noexcept
 {
-    std::vector<char*> raw;
-    raw.reserve(argv.size() + 1U);
-
-    for (auto& arg : argv) {
-        raw.push_back(arg.data());
+    int in = stdin_fd;
+    if (in < 0) {
+        in = ::open("/dev/null", O_RDONLY);
     }
-    raw.push_back(nullptr);
-
-    return raw;
-}
-
-[[nodiscard]]
-int wait_for_child(pid_t pid) noexcept
-{
-    int status = 0;
-
-    while (::waitpid(pid, &status, 0) < 0) {
-        if (errno == EINTR) {
-            continue;
+    if (in >= 0) {
+        ::dup2(in, STDIN_FILENO);
+        if (in > STDERR_FILENO) {
+            ::close(in);
         }
+    }
+    ::dup2(out_wr, STDOUT_FILENO);
+    ::dup2(out_wr, STDERR_FILENO);
+    if (out_wr > STDERR_FILENO) {
+        ::close(out_wr);
+    }
+    ::execvp(argv[0], argv);
+    ::_exit(127);
+}
+
+// fork+exec `args` with stdout+stderr merged into a pipe (read end returned in
+// `out_rd`, non-blocking) and stdin either /dev/null or a pipe (`in_wr`,
+// non-blocking). Returns the pid, or -1.
+[[nodiscard]]
+pid_t spawn(std::vector<std::string> args, bool with_stdin,
+            FileDescriptor& out_rd, FileDescriptor& in_wr) noexcept
+{
+    if (args.empty()) {
         return -1;
     }
 
-    if (WIFEXITED(status)) {
-        return WEXITSTATUS(status);
-    }
+    try {
+        int op[2] = {-1, -1};
+        if (::pipe2(op, O_CLOEXEC) < 0) {
+            Logger::err(std::string("exec_util: pipe2 failed: ") + std::strerror(errno));
+            return -1;
+        }
+        FileDescriptor out_r(op[0]);
+        FileDescriptor out_w(op[1]);
 
-    return -1;
+        FileDescriptor in_r;
+        FileDescriptor in_w;
+        if (with_stdin) {
+            int ip[2] = {-1, -1};
+            if (::pipe2(ip, O_CLOEXEC) < 0) {
+                Logger::err(std::string("exec_util: pipe2(stdin) failed: ") + std::strerror(errno));
+                return -1;
+            }
+            in_r.reset(ip[0]);
+            in_w.reset(ip[1]);
+        }
+
+        std::vector<char*> raw;
+        raw.reserve(args.size() + 1U);
+        for (auto& a : args) {
+            raw.push_back(a.data());
+        }
+        raw.push_back(nullptr);
+
+        const pid_t pid = ::fork();
+        if (pid < 0) {
+            Logger::err(std::string("exec_util: fork failed: ") + std::strerror(errno));
+            return -1;
+        }
+        if (pid == 0) {
+            run_child(in_r.get(), out_w.get(), raw.data());
+        }
+
+        out_w.reset();
+        in_r.reset();
+        static_cast<void>(set_nonblocking(out_r.get()));
+        if (in_w.valid()) {
+            static_cast<void>(set_nonblocking(in_w.get()));
+        }
+        out_rd = std::move(out_r);
+        in_wr = std::move(in_w);
+        return pid;
+    } catch (...) {
+        return -1;
+    }
 }
 
-// Non-blocking waitpid: returns true if the child has already exited
-// (exit_code populated), false if it's still running. Does not block.
+// Non-blocking reap. True when the child is gone (exit_code filled; -1 when
+// it died from a signal or waitpid failed).
 [[nodiscard]]
 bool try_reap(pid_t pid, int& exit_code) noexcept
 {
     int status = 0;
-    const pid_t ret = ::waitpid(pid, &status, WNOHANG);
-    if (ret == 0) {
-        return false; // still running
+    pid_t r;
+    do {
+        r = ::waitpid(pid, &status, WNOHANG);
+    } while (r < 0 && errno == EINTR);
+
+    if (r == 0) {
+        return false;
     }
-    if (ret < 0) {
-        // ECHILD etc — treat as gone so we don't spin forever on it.
+    if (r < 0) {
         exit_code = -1;
         return true;
     }
-
     exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
     return true;
 }
 
-// One in-flight child spawned for exec_batch.
-struct BatchChild {
-    pid_t pid = -1;
-    FileDescriptor read_fd;
-    std::chrono::steady_clock::time_point deadline {};
-    size_t result_index = 0;
-    bool started = false; // false until actually forked (budget may skip it)
-};
-
-// Fork+exec a single command, non-blocking — caller owns the returned fd.
-// Returns pid < 0 on failure (fork/pipe2 error); caller should treat the
-// corresponding result as a failure without killing the whole batch.
-[[nodiscard]]
-pid_t spawn_one(
-    const std::vector<std::string>& argv_owned,
-    FileDescriptor& out_read_fd) noexcept
+void kill_and_reap(pid_t pid) noexcept
 {
-    if (argv_owned.empty()) {
-        return -1;
+    static_cast<void>(::kill(pid, SIGKILL));
+    int status = 0;
+    while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {
     }
-
-    std::array<int, 2U> pipefd {-1, -1};
-    if (::pipe2(pipefd.data(), O_CLOEXEC) < 0) {
-        Logger::err("exec_util: pipe2 failed (batch)");
-        return -1;
-    }
-
-    FileDescriptor read_fd(pipefd[0]);
-    FileDescriptor write_fd(pipefd[1]);
-
-    // execvp mutates neither argv contents nor the owning strings here, but
-    // make_argv() needs a non-const vector<string>& to fill char* pointers
-    // into existing storage — copy once per spawn, owned by the child setup.
-    std::vector<std::string> owned_copy = argv_owned;
-    auto raw_args = make_argv(owned_copy);
-
-    const pid_t pid = ::fork();
-    if (pid < 0) {
-        Logger::err("exec_util: fork failed (batch)");
-        return -1;
-    }
-
-    if (pid == 0) {
-        // Redirect stdin to /dev/null — cmd package/appops doesn't read
-        // stdin, but leaving it open to whatever the parent had is sloppy
-        // and could matter if a future command does.
-        // stdout/stderr go to the pipe so the parent can capture output.
-        int devnull = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
-        if (devnull >= 0) {
-            static_cast<void>(::dup2(devnull, STDIN_FILENO));
-            if (devnull > STDERR_FILENO) ::close(devnull);
-        }
-        static_cast<void>(::dup2(write_fd.get(), STDOUT_FILENO));
-        static_cast<void>(::dup2(write_fd.get(), STDERR_FILENO));
-        read_fd.reset();
-        write_fd.reset();
-        ::execvp(raw_args[0], raw_args.data());
-        _exit(127);
-    }
-
-    write_fd.reset();
-    out_read_fd = std::move(read_fd);
-    return pid;
 }
 
-} // namespace
+// Read whatever is available right now from a non-blocking fd. Returns false
+// once the writer side is closed (EOF) or the fd is unusable.
+[[nodiscard]]
+bool drain_fd(int fd, std::string& out, size_t cap) noexcept
+{
+    try {
+        char buf[kReadBufferSize];
+        for (int i = 0; i < kMaxReadsPerDrain; ++i) {
+            const ssize_t n = ::read(fd, buf, sizeof(buf));
+            if (n > 0) {
+                const auto got = static_cast<size_t>(n);
+                if (out.size() < cap) {
+                    out.append(buf, std::min(got, cap - out.size()));
+                }
+                continue;
+            }
+            if (n == 0) {
+                return false;
+            }
+            if (errno == EINTR) {
+                continue;
+            }
+            return errno == EAGAIN || errno == EWOULDBLOCK;
+        }
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
 
-ExecResult exec_cmd(
-    std::span<const std::string_view> argv,
-    std::chrono::seconds timeout) noexcept
+// Ignore SIGPIPE while feeding a child's stdin; restore on scope exit.
+class SigPipeGuard {
+public:
+    SigPipeGuard() noexcept
+    {
+        struct sigaction ign {};
+        ign.sa_handler = SIG_IGN;
+        sigemptyset(&ign.sa_mask);
+        active_ = ::sigaction(SIGPIPE, &ign, &old_) == 0;
+    }
+    SigPipeGuard(const SigPipeGuard&) = delete;
+    SigPipeGuard& operator=(const SigPipeGuard&) = delete;
+    ~SigPipeGuard() noexcept
+    {
+        if (active_) {
+            static_cast<void>(::sigaction(SIGPIPE, &old_, nullptr));
+        }
+    }
+
+private:
+    struct sigaction old_ {};
+    bool active_ = false;
+};
+
+[[nodiscard]]
+ExecResult exec_impl(std::span<const std::string_view> argv,
+                     std::string_view input,
+                     std::chrono::seconds timeout) noexcept
 {
     ExecResult result;
     if (argv.empty()) {
@@ -250,103 +225,153 @@ ExecResult exec_cmd(
     }
 
     try {
-        auto owned_args = own_args(argv);
-        auto raw_args = make_argv(owned_args);
-
-        std::array<int, 2U> pipefd {-1, -1};
-        if (::pipe2(pipefd.data(), O_CLOEXEC) < 0) {
-            Logger::err("exec_util: pipe2 failed");
-            return result;
+        const bool has_input = !input.empty();
+        std::optional<SigPipeGuard> sigpipe;
+        if (has_input) {
+            sigpipe.emplace();
         }
 
-        FileDescriptor read_fd(pipefd[0]);
-        FileDescriptor write_fd(pipefd[1]);
-
-        const pid_t pid = ::fork();
+        FileDescriptor out_rd;
+        FileDescriptor in_wr;
+        const pid_t pid = spawn(own_args(argv), has_input, out_rd, in_wr);
         if (pid < 0) {
-            Logger::err("exec_util: fork failed");
             return result;
         }
 
-        if (pid == 0) {
-            static_cast<void>(::dup2(write_fd.get(), STDOUT_FILENO));
-            static_cast<void>(::dup2(write_fd.get(), STDERR_FILENO));
-            read_fd.reset();
-            write_fd.reset();
-            ::execvp(raw_args[0], raw_args.data());
-            _exit(127);
-        }
+        const bool bounded = timeout.count() > 0;
+        const auto deadline = bounded ? Clock::now() + timeout : Clock::time_point::max();
 
-        write_fd.reset();
+        size_t in_off = 0U;
+        bool out_open = true;
+        bool reaped = false;
+        bool timed_out = false;
+        int exit_code = -1;
 
-        std::array<char, kReadBufferSize> buffer {};
-        std::chrono::milliseconds elapsed{0};
-        const auto timeout_ms =
-            std::chrono::duration_cast<std::chrono::milliseconds>(timeout);
-        struct pollfd pfd {
-            read_fd.get(),
-            POLLIN,
-            0
-        };
-        bool killed = false;
-
-        while (true) {
-            const int ret = ::poll(
-                &pfd,
-                1,
-                static_cast<int>(kPollInterval.count()));
-
-            if (ret > 0) {
-                if ((pfd.revents & (POLLIN | POLLHUP)) != 0) {
-                    const auto n =
-                        ::read(read_fd.get(), buffer.data(), buffer.size());
-                    if (n > 0) {
-                        result.stdout_str.append(
-                            buffer.data(),
-                            static_cast<size_t>(n));
-                    } else if (n == 0) {
-                        break;
-                    } else if (errno != EINTR) {
-                        break;
-                    }
-                }
-
-                if ((pfd.revents & (POLLERR | POLLNVAL)) != 0) {
+        while (out_open) {
+            int wait_ms = static_cast<int>(kPollInterval.count());
+            if (bounded) {
+                const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    deadline - Clock::now());
+                if (left.count() <= 0) {
+                    timed_out = true;
                     break;
                 }
-            } else if (ret == 0) {
-                elapsed += kPollInterval;
-                if (timeout.count() > 0 && elapsed >= timeout_ms) {
-                    Logger::warn("exec_util: timeout, killing child");
-                    static_cast<void>(::kill(pid, SIGKILL));
-                    killed = true;
-                    break;
+                wait_ms = static_cast<int>(std::min<long long>(wait_ms, left.count()));
+            }
+
+            struct pollfd pfds[2];
+            nfds_t nfds = 0;
+            pfds[nfds++] = {out_rd.get(), POLLIN, 0};
+            const bool feeding = in_wr.valid() && in_off < input.size();
+            if (feeding) {
+                pfds[nfds++] = {in_wr.get(), POLLOUT, 0};
+            }
+
+            const int rc = ::poll(pfds, nfds, wait_ms);
+            if (rc < 0) {
+                if (errno == EINTR) {
+                    continue;
                 }
-            } else if (errno != EINTR) {
                 break;
+            }
+
+            if (rc == 0) {
+                // Idle. The child may already be gone while a grandchild
+                // keeps the pipe open — don't wait for an EOF that never comes.
+                if (try_reap(pid, exit_code)) {
+                    reaped = true;
+                    static_cast<void>(drain_fd(out_rd.get(), result.stdout_str, kDefaultMaxOutputBytes));
+                    break;
+                }
+                continue;
+            }
+
+            if ((pfds[0].revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
+                if (!drain_fd(out_rd.get(), result.stdout_str, kDefaultMaxOutputBytes)) {
+                    out_open = false;
+                }
+            }
+
+            if (nfds == 2 && (pfds[1].revents & (POLLOUT | POLLERR | POLLHUP)) != 0) {
+                const ssize_t w = ::write(in_wr.get(), input.data() + in_off, input.size() - in_off);
+                if (w > 0) {
+                    in_off += static_cast<size_t>(w);
+                } else if (w < 0 && errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) {
+                    in_off = input.size(); // child closed stdin early — stop feeding
+                }
+                if (in_off >= input.size()) {
+                    in_wr.reset(); // EOF for the child
+                }
             }
         }
 
-        read_fd.reset();
+        in_wr.reset();
 
-        result.exit_code = killed ? -1 : wait_for_child(pid);
-        if (killed) {
-            static_cast<void>(wait_for_child(pid));
+        if (!reaped && !timed_out) {
+            // Output closed; the child should be exiting. Wait for it, but
+            // never past the deadline (a child can close stdout and hang).
+            int backoff_ms = 1;
+            for (;;) {
+                if (try_reap(pid, exit_code)) {
+                    reaped = true;
+                    break;
+                }
+                if (bounded && Clock::now() >= deadline) {
+                    timed_out = true;
+                    break;
+                }
+                ::poll(nullptr, 0, backoff_ms);
+                backoff_ms = std::min(backoff_ms * 2, 20);
+            }
         }
 
+        if (timed_out) {
+            Logger::warn("exec_util: command timed out, killing: " + std::string(argv[0]));
+            kill_and_reap(pid);
+            result.exit_code = -1;
+            return result;
+        }
+
+        result.exit_code = exit_code;
         return result;
     } catch (...) {
-        return result;
+        return ExecResult{};
     }
+}
+
+struct BatchChild {
+    pid_t pid = -1;
+    FileDescriptor read_fd;
+    Clock::time_point deadline;
+    size_t result_index = 0U;
+    bool eof = false;
+};
+
+} // namespace
+
+ExecResult exec_cmd(
+    std::span<const std::string_view> argv,
+    std::chrono::seconds timeout) noexcept
+{
+    return exec_impl(argv, {}, timeout);
 }
 
 ExecResult exec_cmd(
     std::initializer_list<std::string_view> argv,
     int timeout_sec) noexcept
 {
-    return exec_cmd(
+    return exec_impl(
         std::span<const std::string_view>(argv.begin(), argv.size()),
+        {},
         std::chrono::seconds(timeout_sec));
+}
+
+ExecResult exec_cmd_stdin(
+    std::span<const std::string_view> argv,
+    std::string_view input,
+    std::chrono::seconds timeout) noexcept
+{
+    return exec_impl(argv, input, timeout);
 }
 
 std::vector<ExecResult> exec_batch(
@@ -362,8 +387,7 @@ std::vector<ExecResult> exec_batch(
     }
 
     try {
-        const auto batch_deadline =
-            std::chrono::steady_clock::now() + total_budget;
+        const auto batch_deadline = Clock::now() + total_budget;
         const size_t concurrency =
             std::max<size_t>(1U, std::min(max_concurrent, commands.size()));
         const size_t spawn_failure_limit =
@@ -373,30 +397,16 @@ std::vector<ExecResult> exec_batch(
         in_flight.reserve(concurrency);
 
         size_t next_to_start = 0U;
-        bool budget_exceeded = false;
         size_t consecutive_spawn_failures = 0U;
         bool spawn_circuit_open = false;
 
-        // Launch the initial wave up to `concurrency`.
-        //
-        // spawn_circuit_open guards against a burst of fork()/pipe2()
-        // failures in a row — almost always a sign the system is out of
-        // file descriptors or process slots, not a transient blip. When
-        // that happens, retrying immediately in a tight loop just burns
-        // CPU while the underlying resource pressure is still present, so
-        // once the threshold is hit we stop attempting further spawns for
-        // the rest of this batch and fail the remaining commands outright.
-        // A single isolated failure does not trip this — the counter
-        // resets on the next successful spawn — only a genuine run of
-        // failures does.
+        // A run of back-to-back fork()/pipe2() failures means the system is
+        // out of fds or process slots: stop hammering it and fail the rest.
         auto try_start_next = [&]() noexcept {
-            while (in_flight.size() < concurrency &&
-                   next_to_start < commands.size()) {
-                if (std::chrono::steady_clock::now() >= batch_deadline) {
-                    budget_exceeded = true;
+            while (in_flight.size() < concurrency && next_to_start < commands.size()) {
+                if (Clock::now() >= batch_deadline) {
                     return;
                 }
-
                 if (spawn_circuit_open) {
                     results[next_to_start] = ExecResult{-1, {}};
                     ++next_to_start;
@@ -405,29 +415,23 @@ std::vector<ExecResult> exec_batch(
 
                 BatchChild child;
                 child.result_index = next_to_start;
-                child.pid = spawn_one(commands[next_to_start], child.read_fd);
-                child.deadline =
-                    std::chrono::steady_clock::now() + item_timeout;
+                FileDescriptor unused_stdin;
+                child.pid = spawn(commands[next_to_start], false, child.read_fd, unused_stdin);
+                child.deadline = Clock::now() + item_timeout;
 
                 if (child.pid < 0) {
-                    // Spawn failed outright — record failure now, don't
-                    // occupy a concurrency slot for it.
                     results[next_to_start] = ExecResult{-1, {}};
                     ++next_to_start;
-                    ++consecutive_spawn_failures;
-                    if (consecutive_spawn_failures >= spawn_failure_limit) {
+                    if (++consecutive_spawn_failures >= spawn_failure_limit) {
                         Logger::err(
-                            "exec_util: " +
-                            std::to_string(consecutive_spawn_failures) +
-                            " consecutive spawn failures — aborting "
-                            "remaining spawns in this batch");
+                            "exec_util: " + std::to_string(consecutive_spawn_failures) +
+                            " consecutive spawn failures — aborting remaining spawns in this batch");
                         spawn_circuit_open = true;
                     }
                     continue;
                 }
 
                 consecutive_spawn_failures = 0U;
-                child.started = true;
                 in_flight.push_back(std::move(child));
                 ++next_to_start;
             }
@@ -435,141 +439,106 @@ std::vector<ExecResult> exec_batch(
 
         try_start_next();
 
-        // Reuse pfds across iterations to avoid per-poll heap allocation.
-        // Sized to concurrency on entry; resize() each iteration since
-        // in_flight shrinks as children finish.
         std::vector<struct pollfd> pfds;
         pfds.reserve(concurrency);
 
         while (!in_flight.empty()) {
-            if (std::chrono::steady_clock::now() >= batch_deadline) {
-                budget_exceeded = true;
+            if (Clock::now() >= batch_deadline) {
                 break;
             }
 
+            // Children that already closed their output only await reaping:
+            // poll briefly instead of sleeping the full interval for them.
+            bool any_eof = false;
             pfds.resize(in_flight.size());
             for (size_t i = 0; i < in_flight.size(); ++i) {
-                pfds[i] = {in_flight[i].read_fd.get(), POLLIN, 0};
+                any_eof = any_eof || in_flight[i].eof;
+                pfds[i] = {in_flight[i].eof ? -1 : in_flight[i].read_fd.get(), POLLIN, 0};
             }
 
-            const int ret = ::poll(
-                pfds.data(),
-                static_cast<nfds_t>(pfds.size()),
-                static_cast<int>(kPollInterval.count()));
-
+            const int wait_ms = any_eof ? 5 : static_cast<int>(kPollInterval.count());
+            const int ret = ::poll(pfds.data(), static_cast<nfds_t>(pfds.size()), wait_ms);
             if (ret < 0 && errno != EINTR) {
                 Logger::err("exec_util: batch poll error");
                 break;
             }
 
-            std::array<char, kReadBufferSize> buffer {};
-
-            // Drain any fds that are ready.
             if (ret > 0) {
                 for (size_t i = 0U; i < in_flight.size(); ++i) {
-                    const auto& revents = pfds[i].revents;
-                    if ((revents & (POLLIN | POLLHUP)) == 0 &&
-                        (revents & (POLLERR | POLLNVAL)) == 0) {
+                    if ((pfds[i].revents & (POLLIN | POLLHUP | POLLERR)) == 0) {
                         continue;
                     }
-
                     auto& child = in_flight[i];
-                    if ((revents & POLLIN) != 0) {
-                        const auto n = ::read(
-                            child.read_fd.get(),
-                            buffer.data(),
-                            buffer.size());
-                        if (n > 0) {
-                            results[child.result_index].stdout_str.append(
-                                buffer.data(),
-                                static_cast<size_t>(n));
-                        }
+                    if (!drain_fd(child.read_fd.get(),
+                                  results[child.result_index].stdout_str,
+                                  kDefaultMaxOutputBytes)) {
+                        child.eof = true;
                     }
                 }
             }
 
-            // Reap anything that has exited or blown its per-item deadline,
-            // independent of poll readiness — a child can exit with no
-            // further output (POLLHUP without POLLIN already handled above,
-            // but WNOHANG here is the authoritative exit check).
-            const auto now = std::chrono::steady_clock::now();
-            std::vector<BatchChild> still_running;
-            still_running.reserve(in_flight.size());
-
-            for (auto& child : in_flight) {
+            const auto now = Clock::now();
+            for (size_t i = 0U; i < in_flight.size();) {
+                auto& child = in_flight[i];
                 int exit_code = -1;
+                bool done = false;
+
                 if (try_reap(child.pid, exit_code)) {
-                    // Drain any final buffered bytes before closing.
-                    while (true) {
-                        const auto n = ::read(
-                            child.read_fd.get(),
-                            buffer.data(),
-                            buffer.size());
-                        if (n <= 0) {
-                            break;
-                        }
-                        results[child.result_index].stdout_str.append(
-                            buffer.data(),
-                            static_cast<size_t>(n));
-                    }
+                    static_cast<void>(drain_fd(child.read_fd.get(),
+                                               results[child.result_index].stdout_str,
+                                               kDefaultMaxOutputBytes));
                     results[child.result_index].exit_code = exit_code;
-                    continue; // child.read_fd closes via destructor below
+                    done = true;
+                } else if (now >= child.deadline) {
+                    Logger::warn("exec_util: batch item timed out, killing");
+                    kill_and_reap(child.pid);
+                    results[child.result_index].exit_code = -1;
+                    done = true;
                 }
 
-                if (now >= child.deadline) {
-                    Logger::warn("exec_util: batch item timeout, killing pid");
-                    static_cast<void>(::kill(child.pid, SIGKILL));
-                    static_cast<void>(wait_for_child(child.pid));
-                    results[child.result_index] = ExecResult{-1, {}};
-                    continue;
+                if (done) {
+                    if (i + 1U != in_flight.size()) {
+                        in_flight[i] = std::move(in_flight.back());
+                    }
+                    in_flight.pop_back();
+                } else {
+                    ++i;
                 }
-
-                still_running.push_back(std::move(child));
             }
-
-            in_flight = std::move(still_running);
 
             try_start_next();
-            if (budget_exceeded) {
-                break;
-            }
         }
 
-        if (budget_exceeded) {
-            Logger::err(
-                "exec_util: batch total budget exceeded — killing " +
-                std::to_string(in_flight.size()) +
-                " in-flight, skipping " +
-                std::to_string(commands.size() - next_to_start) +
-                " unstarted");
-
+        // Budget exhausted / poll error: nothing may be left running, and
+        // anything unstarted is reported as failed — never as success.
+        if (!in_flight.empty()) {
+            Logger::warn("exec_util: batch budget exhausted, killing " +
+                         std::to_string(in_flight.size()) + " in-flight command(s)");
             for (auto& child : in_flight) {
-                static_cast<void>(::kill(child.pid, SIGKILL));
-                static_cast<void>(wait_for_child(child.pid));
-                results[child.result_index] = ExecResult{-1, {}};
+                kill_and_reap(child.pid);
+                results[child.result_index].exit_code = -1;
             }
-            for (size_t i = next_to_start; i < commands.size(); ++i) {
-                results[i] = ExecResult{-1, {}};
-            }
+            in_flight.clear();
         }
-
-        return results;
+        for (size_t i = next_to_start; i < commands.size(); ++i) {
+            results[i] = ExecResult{-1, {}};
+        }
     } catch (...) {
-        Logger::err("exec_util: exception in batch — returning partial results");
-        return results;
+        Logger::err("exec_util: exception in exec_batch");
     }
+
+    return results;
 }
 
 bool sysfs_write(std::string_view path, std::string_view value) noexcept
 {
     try {
-        const std::string owned_path(path);
-        FileDescriptor fd(::open(owned_path.c_str(), O_WRONLY | O_CLOEXEC));
+        const std::string owned(path);
+        FileDescriptor fd(::open(owned.c_str(), O_WRONLY | O_CLOEXEC));
         if (!fd.valid()) {
             return false;
         }
-
-        return write_all(fd.get(), value);
+        return sysutil::write_all(fd.get(), value);
     } catch (...) {
         return false;
     }
@@ -578,29 +547,26 @@ bool sysfs_write(std::string_view path, std::string_view value) noexcept
 std::string sysfs_read(std::string_view path) noexcept
 {
     try {
-        const std::string owned_path(path);
-        FileDescriptor fd(::open(owned_path.c_str(), O_RDONLY | O_CLOEXEC));
+        const std::string owned(path);
+        FileDescriptor fd(::open(owned.c_str(), O_RDONLY | O_CLOEXEC));
         if (!fd.valid()) {
             return {};
         }
 
-        std::array<char, kSysfsReadBufferSize> buffer {};
-        ssize_t n = 0;
+        char buf[kSysfsReadBufferSize];
+        ssize_t n;
         do {
-            n = ::read(fd.get(), buffer.data(), buffer.size() - 1U);
+            n = ::read(fd.get(), buf, sizeof(buf) - 1U);
         } while (n < 0 && errno == EINTR);
-
         if (n <= 0) {
             return {};
         }
 
-        size_t size = static_cast<size_t>(n);
-        while (size > 0U &&
-               (buffer[size - 1U] == '\n' || buffer[size - 1U] == '\r')) {
-            --size;
+        std::string out(buf, static_cast<size_t>(n));
+        while (!out.empty() && (out.back() == '\n' || out.back() == '\r')) {
+            out.pop_back();
         }
-
-        return std::string(buffer.data(), size);
+        return out;
     } catch (...) {
         return {};
     }

@@ -66,7 +66,7 @@ struct AutoDnsConfig {
     // plus the "v4-" 464XLAT stacked variants.
     std::vector<std::string> cellular_prefixes{
         "rmnet", "v4-rmnet", "ccmni", "v4-ccmni", "ccemni",
-        "seth", "v4-seth", "sipa", "pdp", "ppp", "wwan",
+        "seth", "v4-seth", "sipa", "pdp", "wwan",
     };
 
     [[nodiscard]] DnsSetting wifi_profile() const;

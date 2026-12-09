@@ -21,8 +21,9 @@ sleep in `poll()` with no timeout while nothing happens.
 | Trigger | What runs | How |
 |---|---|---|
 | Install / update | `yay_apply --full` | `customize.sh` |
-| Early boot (post-fs-data) | `yay_apply --post` | `post-fs-data.sh` |
-| Boot completed | `yay_apply --boot` | `service.sh` |
+| Early boot (post-fs-data) | boot properties | `system.prop`, loaded by Magisk/KernelSU/APatch itself (no process) |
+| Boot completed | `yay_apply --rotate-log`, then daemons, then `yay_apply --boot` in the background | `service.sh` |
+| Storage unlocked after boot | `yay_apply --cleanup` (game log cleanup) | `service.sh` |
 | rules.json changed | `yay_apply --rules` | inotify watcher (opt-in) |
 | game_config.json changed | `yay_apply --game` | inotify watcher (opt-in) |
 | Boot completed (opt-in via `dns_config.json`) | `yay_dns --start` | `service.sh` |
@@ -31,10 +32,27 @@ sleep in `poll()` with no timeout while nothing happens.
 | Foreground app / screen change | `yay_net` switches profile (Smart Auto) | `logcat -b events` line (no polling) |
 | App process forked (fingerprint match only) | `systemui_media_fix.so` PLT hook | Zygisk |
 
-Hash caching: `--rules` is skipped at boot if `rules.json` hasn't changed
-since last run — component disable and appops mode overrides are persistent
-Android-side state (they survive reboot on their own), so re-applying them
-when nothing changed would just be redundant binder calls. `--game` and
+Rules state (hash **and** journal): component disables and appops overrides are
+persistent Android-side state (they survive reboot on their own), so a boot with
+an unchanged `rules.json` costs one hash and nothing else. On top of the hash,
+`cache/rules.applied.json` records what yay actually applied. Every run diffs
+`rules.json` against it:
+
+- only **new or changed** entries are executed — an entry that failed is retried
+  on its own next run, the other hundred are not re-run;
+- entries you **remove or switch to `enabled:false` are reverted** (component →
+  manifest default via `default-state`, appops → `default`);
+- `yay_apply --revert` (run by the uninstaller) undoes everything in the journal;
+- the hash is saved only after a pass with **no failures**, so a transient error
+  right after boot is never "remembered" as done;
+- a journal older than 7 days triggers one full re-apply (self-heals state lost
+  to an app uninstall/reinstall).
+
+Upgrading from a version without a journal: the first run applies everything once
+and creates it. Entries you had already toggled off *before* upgrading were never
+journaled and stay as they are.
+
+`--game` and
 `--io` are **not** hash-guarded and always run in full on every invocation:
 downscale, log cleanup, the I/O scheduler, and TCP congestion control are
 all runtime state that Android itself resets every boot, so they need to be
@@ -49,8 +67,9 @@ is rejected outright and logged; nothing partial is applied from it.
 
 ## What it does
 
-**post-fs-data (early boot)**
-- `resetprop`: dex2oat compiler filter, debug flags, phantom process monitor
+**early boot**
+- `system.prop`: dex2oat compiler filter, debug flags, phantom process monitor
+  (loaded by the root solution — no `resetprop` processes, nothing blocks boot)
 
 **boot**
 - I/O scheduler: kyber → mq-deadline → deadline (first available per device)
@@ -59,7 +78,7 @@ is rejected outright and logged; nothing partial is applied from it.
 - Component disable: analytics, measurement, OTA update receivers (see `config/rules.json`)
 - Appops: per-package op overrides (see `config/rules.json`)
 - Game mode: per-package resolution downscale via Android GameManager API
-- fstrim: deferred 60s after boot
+- fstrim: 3 minutes after boot, at most once every 3 days (Android also trims in idle maintenance)
 - Auto Private DNS (opt-in): Wi-Fi → your NextDNS host, mobile data → Cloudflare (see below)
 - Network engine (opt-in): sysctl profiles, Smart Auto by foreground app, per-app boost / isolate, TCP choice, reversible tweaks (see below)
 
@@ -103,19 +122,22 @@ not as a partially-applied or silently-wrong run.
 ### Dry-run mode
 
 `yay_apply --rules --dry-run` loads and validates `rules.json` exactly
-like a real `--rules` run, but logs every `cmd package` / `cmd appops`
-invocation it *would* make instead of actually running them — no
-subprocess is spawned, and the hash cache is neither read nor written.
-Useful for previewing the effect of a config change (by hand or from a
-future web UI) before committing to it. Output goes to the normal log
-(`/data/adb/yay/run.log` / `adb logcat -s yay`).
+like a real `--rules` run, but **prints** the plan (what would be applied and
+what would be reverted) to stdout and the log instead of running it — no
+subprocess is spawned, and the hash and journal are neither read-for-skip nor
+written. The WebUI's Preview button uses it on an *unsaved* draft:
 
 ```sh
-/data/adb/modules/yay/bin/yay_apply --rules --dry-run
+yay_apply --rules --dry-run                       # the saved rules.json
+yay_apply --rules --dry-run --config /path/x.json # any file (the WebUI draft)
 ```
 
-`--dry-run` is only meaningful paired with `--rules`; it's ignored (with a
-log warning) if combined with any other mode.
+Arguments are strict: an unknown flag, no mode, or a flag paired with the wrong
+mode (`--dry-run` only with `--rules`/`--revert`; `--force`/`--config` only with
+`--rules`) exits 64 with a usage message instead of silently running a real
+apply. Exit codes: `0` ok, `1` ran but something failed, `2` config unreadable
+or invalid, `75` another apply holds the lock. Applies are serialised with a
+lock, so the UI, the watcher and boot can never run two at once.
 
 ---
 
@@ -230,14 +252,13 @@ CPU and memory overhead when idle.
 To enable (or use the WebUI toggle in Settings):
 ```sh
 touch /data/adb/yay/enable_watch
-# Takes effect on next boot, or restart service.sh manually
+/data/adb/modules/yay/bin/yay_watch --start    # no reboot needed
 ```
 
 To disable:
 ```sh
 rm /data/adb/yay/enable_watch
-# Kill running watcher:
-pkill yay_watch
+/data/adb/modules/yay/bin/yay_watch --stop
 ```
 
 The flag lives in `/data/adb/yay/` so it survives module updates. (Up to
@@ -565,13 +586,21 @@ adb logcat -s yay       — real-time (tag: yay / yay_watch)
 │   ├── dns_config.json
 │   └── net_config.json
 ├── cache/
-│   ├── rules.hash      ← hash of last applied rules.json (rules.json only — see Hash caching above)
+│   ├── rules.hash      ← hash of the last fully successful rules.json pass
+│   ├── rules.applied.json ← journal of applied rules (diff + revert, see Rules state above)
+│   ├── apply.lock      ← serialises yay_apply runs
+│   ├── yay_watch.lock  ← single-instance lock for yay_watch
 │   └── yay_dns.lock    ← single-instance lock for yay_dns
 └── run.log
 ```
 
-Config and cache survive module updates. Uninstalling Magisk module does NOT
-delete `/data/adb/yay/` — remove manually if desired.
+Config and cache survive module updates. Uninstalling the module does NOT
+delete `/data/adb/yay/` — remove manually if desired. It does undo its changes:
+the uninstaller runs during the boot that removes the module, before the system
+services it needs exist, so it stages private copies of `yay_apply`/`yay_net` in
+`/data/adb/yay/revert/` and finishes after boot completes (`yay_net --restore`,
+`yay_apply --revert`), then deletes them. Debug logging is opt-in:
+`touch /data/adb/yay/debug`.
 
 ---
 
@@ -630,9 +659,9 @@ yay/
 ├── CMakeLists.txt
 ├── build.sh
 ├── customize.sh
-├── post-fs-data.sh
+├── system.prop         ← boot properties (loaded by the root solution)
 ├── service.sh
-├── uninstall.sh        ← stops daemons, runs `yay_net --restore`
+├── uninstall.sh        ← defers `yay_net --restore` + `yay_apply --revert` until boot completes
 ├── NOTICE              ← third-party notices (PingPimp, Apache-2.0)
 ├── LICENSES/
 ├── skip_mount
@@ -642,6 +671,44 @@ yay/
 ---
 
 ## Changelog
+
+**v1.7** — reliability / efficiency audit
+- **Rules are reversible.** A journal records what was applied; removing a rule or
+  switching it off now reverts it, `yay_apply --revert` undoes everything, and the
+  uninstaller does so after the removal boot (it previously could not: `cmd` does
+  not exist yet at that point).
+- **Failures are no longer remembered as success.** The rules hash is saved only
+  after a clean pass; failed entries are retried alone on the next run.
+- `yay_net --restore` now really restores ksoftirqd priority, Wi-Fi power-save and
+  low-latency mode (it relied on in-memory flags that a fresh process never had);
+  Settings backups are kept until the write actually succeeded.
+- `yay_net` rebuilds its iptables chains when netd wipes them; the uid map is
+  refreshed on network changes; logcat respawn budget no longer expires for good.
+- Game log cleanup: the package must be the **first** path segment under
+  `Android/data|obb` (another app's directory could pass before); symlinks are not
+  followed; cleanup waits for unlocked storage.
+- Boot path: properties moved to `system.prop` (13 forked `resetprop` calls gone
+  from the boot-blocking phase); daemons start immediately and the apply pass runs
+  in the background; fstrim throttled to once per 3 days and fully detached.
+- `exec_util` rewritten: real deadlines (a chatty or stdout-closing child can no
+  longer outlive its timeout), stdin on `/dev/null`, 8 KiB reads, output cap.
+- Logger: one atomic `write()` per line (processes no longer interleave), throttled
+  rotation checks, 3 log generations, debug level opt-in.
+- I/O scheduler: an already-active scheduler is not rewritten (queue freeze),
+  whole-token matching, boot/rpmb partitions skipped, `read_ahead_kb` clamped;
+  TCP congestion control is left to `yay_net` while it is enabled.
+- Network: `ip_local_port_range` is no longer widened (could collide with local
+  servers), `netdev_budget_usecs` capped (lower softirq latency), IPv6 toggle no
+  longer disables loopback `::1`, app classification matches names precisely
+  (`packageinstaller` is no longer "social").
+- Watcher: `--start`/`--stop`, single-instance lock, stops promptly mid-apply,
+  notices a vanished config directory; the WebUI toggle takes effect immediately.
+- WebUI: atomic config writes (large files chunked past the argv limit), saves are
+  queued, commands time out instead of hanging, the dry-run preview works on the
+  unsaved draft and no longer applies anything, honest result toasts, log export
+  redacts the NextDNS endpoint.
+- Build: `npm ci` from the lockfile, `yay_watch` links only what it uses, new host
+  tests (exec, rules journal end-to-end, game/io helpers), sanitizer-clean.
 
 **v1.6**
 - **Rules and Games are added by picking an app.** The same app browser as the

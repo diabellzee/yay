@@ -651,11 +651,16 @@ int cmd_stop()
         return 0;
     }
     ::kill(pid, SIGTERM);
-    for (int i = 0; i < 20 && lock_holder() > 0; ++i) {
+    for (int i = 0; i < 60 && lock_holder() > 0; ++i) {
         ::poll(nullptr, 0, 100);
     }
-    std::puts("yay_dns: stopped");
-    return 0;
+    if (lock_holder() > 0) {
+        // Mid-evaluation (a `cmd settings` call): don't leave it running.
+        ::kill(pid, SIGKILL);
+        ::poll(nullptr, 0, 200);
+    }
+    std::puts(lock_holder() > 0 ? "yay_dns: could not be stopped" : "yay_dns: stopped");
+    return lock_holder() > 0 ? 1 : 0;
 }
 
 // Evaluate and apply once, without a daemon (debugging / "apply now").

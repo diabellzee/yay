@@ -1,7 +1,9 @@
 import { defineStore } from 'pinia'
 import { useHomeStore } from '@/stores/home'
 import { ref, computed } from 'vue'
-import { readConfig, writeConfig, applyRules, dryRunRules } from '@/helpers/bridge'
+import {
+  readConfig, writeConfig, writeFile, applyRules, dryRunRules, PREVIEW_RULES,
+} from '@/helpers/bridge'
 
 export const useRulesStore = defineStore('rules', () => {
   const components = ref([])
@@ -16,8 +18,8 @@ export const useRulesStore = defineStore('rules', () => {
     if (!q) return components.value
     const lq = q.toLowerCase()
     return components.value.filter(c =>
-      c.package.includes(q) ||
-      c.component.includes(q) ||
+      c.package.toLowerCase().includes(lq) ||
+      c.component.toLowerCase().includes(lq) ||
       (c.note ?? '').toLowerCase().includes(lq)
     )
   })
@@ -36,29 +38,39 @@ export const useRulesStore = defineStore('rules', () => {
     }
   }
 
+  // Disabled or removed entries are REVERTED on the next apply (component back
+  // to its default state, appops reset) — yay_apply keeps a journal of what it
+  // changed, so toggling a rule off really undoes it.
+  const document = () => ({
+    _comment: 'yay rules config. enabled:false or deleting an entry reverts it on the next apply.',
+    version: 1,
+    components: components.value,
+    appops:     appops.value,
+  })
+
   async function save() {
     saving.value = true
     try {
-      await writeConfig('rules.json', {
-        _comment: 'yay rules config. Set enabled:false to skip an entry without deleting it.',
-        version: 1,
-        components: components.value,
-        appops:     appops.value,
-      })
+      await writeConfig('rules.json', document())
       useHomeStore().invalidate()
     } finally {
       saving.value = false
     }
   }
 
+  // Incremental: only new/changed entries run, removed ones are reverted.
+  // (When the watcher is on it fires the same apply — yay_apply's lock makes
+  // the second one a no-op instead of a duplicate run.)
   async function saveAndApply() {
     await save()
-    return applyRules('--force')
+    return applyRules()
   }
 
+  // Previews the CURRENT (possibly unsaved) list from a draft file outside the
+  // watched config dir: nothing is saved, nothing is applied.
   async function previewDryRun() {
-    await save()
-    return dryRunRules()
+    await writeFile(PREVIEW_RULES, JSON.stringify(document(), null, 2))
+    return dryRunRules(PREVIEW_RULES)
   }
 
   const hasComponent = (pkg, comp) => components.value.some((c) => c.package === pkg && c.component === comp)

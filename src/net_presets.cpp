@@ -6,6 +6,13 @@
 // src/system/bin/PingPimp.c. See NOTICE and LICENSES/.
 //
 // Changes from the original (Apache-2.0 §4(b)):
+//   * ipv4/ip_local_port_range is no longer written: PingPimp widened it to
+//     1024-65535, which lets outgoing connections occupy ports that local
+//     servers (adb 5555, proxies, dev servers) bind to -> "address in use".
+//     The device default (32768-60999) is kept.
+//   * core/netdev_budget_usecs is capped at 4000 (game: the kernel default
+//     2000). A longer NAPI poll window raises softirq time per cycle, which
+//     is the opposite of what a latency profile wants.
 //   * Re-expressed as data (one key list, one value row per preset) instead
 //     of six 44-entry op tables.
 //   * "default" is named "balanced": it is PingPimp's own baseline, NOT the
@@ -27,7 +34,7 @@ constexpr Knob k_balanced[] = {
     {"core/netdev_max_backlog", "4096"},
     {"core/somaxconn", "4096"},
     {"core/netdev_budget", "4096"},
-    {"core/netdev_budget_usecs", "8000"},
+    {"core/netdev_budget_usecs", "4000"},
     {"core/optmem_max", "204800"},
     {"core/rmem_default", "262144"},
     {"core/rmem_max", "1048576"},
@@ -61,7 +68,6 @@ constexpr Knob k_balanced[] = {
     {"ipv4/tcp_adv_win_scale", "1"},
     {"ipv4/tcp_max_syn_backlog", "2048"},
     {"ipv4/tcp_max_tw_buckets", "8192"},
-    {"ipv4/ip_local_port_range", "1024 65535"},
     {"ipv4/tcp_fin_timeout", "30"},
     {"ipv4/tcp_keepalive_time", "600"},
     {"ipv4/tcp_keepalive_intvl", "30"},
@@ -72,7 +78,7 @@ constexpr Knob k_game[] = {
     {"core/netdev_max_backlog", "1000"},
     {"core/somaxconn", "1024"},
     {"core/netdev_budget", "6000"},
-    {"core/netdev_budget_usecs", "6000"},
+    {"core/netdev_budget_usecs", "2000"},
     {"core/optmem_max", "102400"},
     {"core/rmem_default", "131072"},
     {"core/rmem_max", "524288"},
@@ -106,7 +112,6 @@ constexpr Knob k_game[] = {
     {"ipv4/tcp_adv_win_scale", "0"},
     {"ipv4/tcp_max_syn_backlog", "1024"},
     {"ipv4/tcp_max_tw_buckets", "4096"},
-    {"ipv4/ip_local_port_range", "1024 65535"},
     {"ipv4/tcp_fin_timeout", "10"},
     {"ipv4/tcp_keepalive_time", "300"},
     {"ipv4/tcp_keepalive_intvl", "10"},
@@ -117,7 +122,7 @@ constexpr Knob k_download[] = {
     {"core/netdev_max_backlog", "16384"},
     {"core/somaxconn", "8192"},
     {"core/netdev_budget", "60000"},
-    {"core/netdev_budget_usecs", "8000"},
+    {"core/netdev_budget_usecs", "4000"},
     {"core/optmem_max", "409600"},
     {"core/rmem_default", "524288"},
     {"core/rmem_max", "16777216"},
@@ -151,7 +156,6 @@ constexpr Knob k_download[] = {
     {"ipv4/tcp_adv_win_scale", "2"},
     {"ipv4/tcp_max_syn_backlog", "4096"},
     {"ipv4/tcp_max_tw_buckets", "16384"},
-    {"ipv4/ip_local_port_range", "1024 65535"},
     {"ipv4/tcp_fin_timeout", "30"},
     {"ipv4/tcp_keepalive_time", "1800"},
     {"ipv4/tcp_keepalive_intvl", "60"},
@@ -162,7 +166,7 @@ constexpr Knob k_streaming[] = {
     {"core/netdev_max_backlog", "8192"},
     {"core/somaxconn", "4096"},
     {"core/netdev_budget", "30000"},
-    {"core/netdev_budget_usecs", "8000"},
+    {"core/netdev_budget_usecs", "4000"},
     {"core/optmem_max", "204800"},
     {"core/rmem_default", "262144"},
     {"core/rmem_max", "8388608"},
@@ -196,7 +200,6 @@ constexpr Knob k_streaming[] = {
     {"ipv4/tcp_adv_win_scale", "1"},
     {"ipv4/tcp_max_syn_backlog", "2048"},
     {"ipv4/tcp_max_tw_buckets", "8192"},
-    {"ipv4/ip_local_port_range", "1024 65535"},
     {"ipv4/tcp_fin_timeout", "20"},
     {"ipv4/tcp_keepalive_time", "1200"},
     {"ipv4/tcp_keepalive_intvl", "30"},
@@ -241,7 +244,6 @@ constexpr Knob k_social[] = {
     {"ipv4/tcp_adv_win_scale", "1"},
     {"ipv4/tcp_max_syn_backlog", "1024"},
     {"ipv4/tcp_max_tw_buckets", "4096"},
-    {"ipv4/ip_local_port_range", "1024 65535"},
     {"ipv4/tcp_fin_timeout", "15"},
     {"ipv4/tcp_keepalive_time", "600"},
     {"ipv4/tcp_keepalive_intvl", "15"},
@@ -252,7 +254,7 @@ constexpr Knob k_outdoor[] = {
     {"core/netdev_max_backlog", "4096"},
     {"core/somaxconn", "2048"},
     {"core/netdev_budget", "8000"},
-    {"core/netdev_budget_usecs", "8000"},
+    {"core/netdev_budget_usecs", "4000"},
     {"core/optmem_max", "102400"},
     {"core/rmem_default", "262144"},
     {"core/rmem_max", "2097152"},
@@ -286,7 +288,6 @@ constexpr Knob k_outdoor[] = {
     {"ipv4/tcp_adv_win_scale", "1"},
     {"ipv4/tcp_max_syn_backlog", "2048"},
     {"ipv4/tcp_max_tw_buckets", "8192"},
-    {"ipv4/ip_local_port_range", "1024 65535"},
     {"ipv4/tcp_fin_timeout", "30"},
     {"ipv4/tcp_keepalive_time", "1200"},
     {"ipv4/tcp_keepalive_intvl", "30"},
@@ -294,12 +295,12 @@ constexpr Knob k_outdoor[] = {
 };
 
 constexpr Preset k_presets[] = {
-    {"balanced", k_balanced, 42, false},
-    {"game", k_game, 42, true},
-    {"download", k_download, 42, false},
-    {"streaming", k_streaming, 42, false},
-    {"social", k_social, 42, false},
-    {"outdoor", k_outdoor, 42, false},
+    {"balanced", k_balanced, 41, false},
+    {"game", k_game, 41, true},
+    {"download", k_download, 41, false},
+    {"streaming", k_streaming, 41, false},
+    {"social", k_social, 41, false},
+    {"outdoor", k_outdoor, 41, false},
 };
 
 } // namespace

@@ -1,4 +1,5 @@
 #include "hash_util.h"
+#include "sys_util.h"
 
 #include <array>
 #include <cinttypes>
@@ -14,70 +15,12 @@ namespace hashutil {
 
 namespace {
 
+using sysutil::FileDescriptor;
+using sysutil::write_all;
+
 constexpr uint64_t kSeed = 5381ULL;
 constexpr size_t kReadBufferSize = 4096U;
 constexpr mode_t kCacheFileMode = 0600;
-
-class FileDescriptor {
-public:
-    explicit FileDescriptor(int fd = -1) noexcept
-        : fd_(fd)
-    {
-    }
-
-    FileDescriptor(const FileDescriptor&) = delete;
-    FileDescriptor& operator=(const FileDescriptor&) = delete;
-
-    FileDescriptor(FileDescriptor&& other) noexcept
-        : fd_(other.release())
-    {
-    }
-
-    FileDescriptor& operator=(FileDescriptor&& other) noexcept
-    {
-        if (this != &other) {
-            reset(other.release());
-        }
-        return *this;
-    }
-
-    ~FileDescriptor() noexcept
-    {
-        reset();
-    }
-
-    [[nodiscard]]
-    int get() const noexcept
-    {
-        return fd_;
-    }
-
-    [[nodiscard]]
-    bool valid() const noexcept
-    {
-        return fd_ >= 0;
-    }
-
-    [[nodiscard]]
-    int release() noexcept
-    {
-        const int fd = fd_;
-        fd_ = -1;
-        return fd;
-    }
-
-    void reset(int fd = -1) noexcept
-    {
-        if (fd_ >= 0) {
-            while (::close(fd_) < 0 && errno == EINTR) {
-            }
-        }
-        fd_ = fd;
-    }
-
-private:
-    int fd_;
-};
 
 [[nodiscard]]
 std::optional<FileDescriptor> open_readonly(std::string_view path) noexcept
@@ -92,32 +35,6 @@ std::optional<FileDescriptor> open_readonly(std::string_view path) noexcept
     } catch (...) {
         return std::nullopt;
     }
-}
-
-[[nodiscard]]
-bool write_all(int fd, std::string_view value) noexcept
-{
-    const auto* data = value.data();
-    size_t remaining = value.size();
-
-    while (remaining > 0U) {
-        const auto written = ::write(fd, data, remaining);
-        if (written < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            return false;
-        }
-        if (written == 0) {
-            return false;
-        }
-
-        const auto written_size = static_cast<size_t>(written);
-        data += written_size;
-        remaining -= written_size;
-    }
-
-    return true;
 }
 
 [[nodiscard]]

@@ -1,235 +1,290 @@
-#include "logger.h"
-#include "exec_util.h"
+// yay_watch — inotify watcher: re-applies a config the moment its file changes.
+//
+//   yay_watch --start   detach and run in the background (idempotent)
+//   yay_watch --stop    stop the running instance
+//   yay_watch --run     run in the foreground (debugging)
+//
+// Zero polling: one poll() with no timeout over {inotify fd, signal pipe}.
+// Applies are serialised by yay_apply's own lock; the watcher never runs two
+// at once and a SIGTERM during an apply stops the child instead of waiting.
 
-#include <array>
+#include "daemon_util.h"
+#include "logger.h"
+
 #include <cerrno>
-#include <cstdlib>
+#include <chrono>
+#include <climits>
+#include <cstdio>
 #include <cstring>
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
 #include <string>
-#include <unistd.h>
 #include <sys/inotify.h>
 #include <sys/wait.h>
-#include <poll.h>
-#include <fcntl.h>
-#include <limits.h>
-#include <signal.h>
+#include <unistd.h>
 
 static constexpr const char* CONFIG_DIR = "/data/adb/yay/config";
 static constexpr const char* LOG_FILE   = "/data/adb/yay/run.log";
+static constexpr const char* LOCK_PATH  = "/data/adb/yay/cache/yay_watch.lock";
 static constexpr const char* YAY_APPLY  = "/data/adb/modules/yay/bin/yay_apply";
 static constexpr int         DEBOUNCE_MS = 1500;
 // The flag lives in /data/adb/yay (persistent across module updates). The old
-// location inside the module directory is wiped on every update — silently
-// turning the watcher off — so it is only honoured as a legacy fallback;
-// service.sh/customize.sh migrate it.
+// location inside the module directory is wiped on every update, so it is
+// only honoured as a legacy fallback; service.sh/customize.sh migrate it.
 static constexpr const char* WATCH_CONFIG_FLAG        = "/data/adb/yay/enable_watch";
 static constexpr const char* WATCH_CONFIG_FLAG_LEGACY = "/data/adb/modules/yay/enable_watch";
 
-static bool flag_exists(const char* path) {
-    return access(path, F_OK) == 0;
-}
+namespace {
 
-static volatile sig_atomic_t g_stop = 0;
-
-// Self-pipe: the handler writes a byte so a poll() with NO timeout wakes for
-// SIGTERM/SIGINT. That replaces the old "poll(5000) just to re-check g_stop"
-// tick, which woke the process every 5 s forever — 17k wakeups/day doing
-// nothing — and still had a window where a signal landing between the
-// g_stop check and poll() was only noticed on the next tick.
-static int g_sig_wr = -1;
-static void on_signal(int) {
-    const int saved = errno;
-    g_stop = 1;
-    if (g_sig_wr >= 0) {
-        const char c = 0;
-        static_cast<void>(!write(g_sig_wr, &c, 1));
-    }
-    errno = saved;
-}
+using Clock = std::chrono::steady_clock;
 
 struct FileMode {
     const char* name;
     const char* mode;
 };
 
-static const FileMode MAPPINGS[] = {
+// Order matters when several files change in one debounce window.
+constexpr FileMode MAPPINGS[] = {
     {"rules.json",       "--rules"},
     {"game_config.json", "--game"},
     {"io_config.json",   "--io"},
 };
+constexpr std::size_t kModeCount = sizeof(MAPPINGS) / sizeof(MAPPINGS[0]);
 
-constexpr size_t kModeCount = sizeof(MAPPINGS) / sizeof(MAPPINGS[0]);
+bool flag_exists(const char* path)
+{
+    return ::access(path, F_OK) == 0;
+}
 
-static void spawn_apply(const char* mode) {
-    Logger::info(std::string("yay_watch: spawning yay_apply ") + mode);
-
-    pid_t pid = fork();
+// Run `yay_apply <mode>` and wait for it — but stay responsive to a stop
+// request: on SIGTERM the child is terminated instead of being waited for.
+void spawn_apply(const daemon_util::Signals& sig, const char* mode)
+{
+    const pid_t pid = ::fork();
     if (pid < 0) {
-        Logger::err("yay_watch: fork failed");
+        Logger::err(std::string("watch: fork failed: ") + std::strerror(errno));
         return;
     }
     if (pid == 0) {
-        setsid();
-        // Close stdin and redirect stdout/stderr to /dev/null so the
-        // child does not inherit the watcher's log fd. yay_apply opens
-        // its own log via Logger::init — inheriting our fd would cause
-        // interleaved, non-atomic writes to run.log from two processes.
-        int devnull = open("/dev/null", O_RDWR | O_CLOEXEC);
-        if (devnull >= 0) {
-            dup2(devnull, STDIN_FILENO);
-            dup2(devnull, STDOUT_FILENO);
-            dup2(devnull, STDERR_FILENO);
-            if (devnull > STDERR_FILENO) close(devnull);
+        ::setsid();
+        const int dn = ::open("/dev/null", O_RDWR);
+        if (dn >= 0) {
+            ::dup2(dn, STDIN_FILENO);
+            ::dup2(dn, STDOUT_FILENO);
+            ::dup2(dn, STDERR_FILENO);
+            if (dn > STDERR_FILENO) ::close(dn);
         }
-        execl(YAY_APPLY, YAY_APPLY, mode, nullptr);
-        _exit(127);
+        ::execl(YAY_APPLY, YAY_APPLY, mode, static_cast<char*>(nullptr));
+        ::_exit(127);
     }
 
-    // Wait for completion — watcher is already async from main flow
     int status = 0;
-    while (waitpid(pid, &status, 0) < 0) {
-        if (errno != EINTR) { status = -1; break; }
+    for (;;) {
+        const pid_t r = ::waitpid(pid, &status, WNOHANG);
+        if (r == pid) {
+            const int code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+            Logger::info(std::string("watch: yay_apply ") + mode + " exit=" + std::to_string(code));
+            return;
+        }
+        if (r < 0 && errno != EINTR) {
+            Logger::warn(std::string("watch: waitpid failed: ") + std::strerror(errno));
+            return;
+        }
+        if (daemon_util::Signals::stop_requested()) {
+            Logger::info(std::string("watch: stop requested — terminating yay_apply ") + mode);
+            static_cast<void>(::kill(pid, SIGTERM));
+            while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+            }
+            return;
+        }
+        struct pollfd p {sig.fd(), POLLIN, 0};
+        if (::poll(&p, 1, 250) > 0 && (p.revents & POLLIN) != 0) {
+            sig.drain();
+        }
     }
-    int code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
-    Logger::info(std::string("yay_watch: yay_apply ") + mode +
-                 " exit=" + std::to_string(code));
 }
 
-// Scan one inotify read buffer for events matching a known config filename.
-// Marks every match in `triggered` (does NOT stop at the first one) — a
-// single editor save batch, or a sync tool touching multiple files close
-// together, can legitimately produce events for more than one of
-// rules.json / game_config.json / io_config.json in the same read().
-// Returns true if at least one new mode was newly marked.
-static bool scan_events(const char* buf, ssize_t len, std::array<bool, kModeCount>& triggered) {
-    bool any_new = false;
-    const char* ptr = buf;
-    while (ptr < buf + len) {
-        auto* ev = reinterpret_cast<const struct inotify_event*>(ptr);
-        ptr += sizeof(struct inotify_event) + ev->len;
-        if (ev->len == 0) continue;
+// Collect the modes whose file changed. Returns false when the watched
+// directory itself went away (IN_IGNORED) — the watch is dead then.
+bool scan_events(const char* buf, ssize_t len, bool (&pending)[kModeCount])
+{
+    bool dir_alive = true;
+    const char* p = buf;
+    const char* end = buf + len;
+    while (p + sizeof(struct inotify_event) <= end) {
+        const auto* ev = reinterpret_cast<const struct inotify_event*>(p);
+        p += sizeof(struct inotify_event) + ev->len;
 
-        for (size_t i = 0; i < kModeCount; ++i) {
-            if (strcmp(ev->name, MAPPINGS[i].name) == 0) {
-                if (!triggered[i]) any_new = true;
-                triggered[i] = true;
+        if ((ev->mask & (IN_IGNORED | IN_DELETE_SELF | IN_MOVE_SELF)) != 0U) {
+            dir_alive = false;
+            continue;
+        }
+        if (ev->len == 0U) continue;
+        for (std::size_t i = 0; i < kModeCount; ++i) {
+            if (std::strcmp(ev->name, MAPPINGS[i].name) == 0) {
+                pending[i] = true;
             }
         }
     }
-    return any_new;
+    return dir_alive;
 }
 
-int main(int /*argc*/, char* /*argv*/[]) {
+int run_daemon()
+{
     Logger::init("yay_watch", LOG_FILE);
-    Logger::info("yay_watch: starting");
 
-    int sigpipe[2] = {-1, -1};
-    if (pipe2(sigpipe, O_CLOEXEC | O_NONBLOCK) != 0) {
-        Logger::err("yay_watch: pipe2 failed");
-        _exit(1);
-    }
-    g_sig_wr = sigpipe[1];
-
-    struct sigaction sa {};
-    sa.sa_handler = on_signal;
-    sigemptyset(&sa.sa_mask);
-    sigaction(SIGTERM, &sa, nullptr);
-    sigaction(SIGINT,  &sa, nullptr);
-
-    const bool config_watch_enabled =
-        flag_exists(WATCH_CONFIG_FLAG) || flag_exists(WATCH_CONFIG_FLAG_LEGACY);
-
-    if (!config_watch_enabled) {
-        // Shouldn't normally happen — service.sh only starts yay_watch at
-        // all when this sentinel is present — but if it was removed
-        // between that check and this process actually starting (e.g.
-        // toggled off in the webui mid-boot), exit cleanly rather than
-        // idle forever doing nothing.
-        Logger::info("yay_watch: config-watch not enabled, exiting");
-        _exit(0);
+    if (!flag_exists(WATCH_CONFIG_FLAG) && !flag_exists(WATCH_CONFIG_FLAG_LEGACY)) {
+        Logger::info("watch: not enabled — exiting");
+        return 0;
     }
 
-    int ifd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    const daemon_util::Fd lock = daemon_util::acquire_lock(LOCK_PATH);
+    if (!lock.valid()) {
+        Logger::info("watch: already running");
+        return 0;
+    }
+
+    daemon_util::Signals sig;
+    if (!sig.install()) {
+        Logger::err("watch: cannot install signal handlers");
+        return 1;
+    }
+
+    const int ifd = ::inotify_init1(IN_CLOEXEC | IN_NONBLOCK);
     if (ifd < 0) {
-        Logger::err("yay_watch: inotify_init1 failed");
-        _exit(1);
+        Logger::err(std::string("watch: inotify_init1 failed: ") + std::strerror(errno));
+        return 1;
     }
+    const daemon_util::Fd ifd_guard(ifd);
 
-    // Watch the config directory — survives atomic editor saves (rename-on-write)
-    int wd = inotify_add_watch(ifd, CONFIG_DIR, IN_CLOSE_WRITE | IN_MOVED_TO);
+    // IN_CLOSE_WRITE covers in-place writes; IN_MOVED_TO covers the atomic
+    // tmp+rename saves the WebUI and save_json() perform.
+    const int wd = ::inotify_add_watch(
+        ifd, CONFIG_DIR, IN_CLOSE_WRITE | IN_MOVED_TO | IN_DELETE_SELF | IN_MOVE_SELF);
     if (wd < 0) {
-        Logger::err(std::string("yay_watch: cannot watch ") + CONFIG_DIR);
-        close(ifd);
-        _exit(1);
+        Logger::err(std::string("watch: inotify_add_watch(") + CONFIG_DIR + ") failed: " +
+                    std::strerror(errno));
+        return 1;
     }
 
-    // Buffer for inotify events. A single read() can return multiple events;
-    // the kernel coalesces bursts. One event slot (sizeof header + NAME_MAX)
-    // is only enough for a single event — with two files saved in quick
-    // succession the second event would silently be dropped from that read().
-    // 64 slots is far more than we will ever see in one burst but still tiny
-    // in absolute terms (~4 KB on most systems).
-    alignas(struct inotify_event)
-    char buf[64 * (sizeof(struct inotify_event) + NAME_MAX + 1)];
+    Logger::info(std::string("watch: started, watching ") + CONFIG_DIR);
 
-    struct pollfd pfds[2] = {
-        {ifd, POLLIN, 0},
-        {sigpipe[0], POLLIN, 0},
-    };
+    bool pending[kModeCount] = {};
+    bool any_pending = false;
+    Clock::time_point last_event{};
+    alignas(struct inotify_event) char buf[4096];
 
-    Logger::info(std::string("yay_watch: watching ") + CONFIG_DIR);
+    while (!daemon_util::Signals::stop_requested()) {
+        int timeout_ms = -1;
+        if (any_pending) {
+            const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                Clock::now() - last_event).count();
+            timeout_ms = elapsed >= DEBOUNCE_MS ? 0 : static_cast<int>(DEBOUNCE_MS - elapsed);
+        }
 
-    while (!g_stop) {
-        // Sleep until inotify has something or a stop signal arrives.
-        int ret = poll(pfds, 2, -1);
-        if (ret < 0) {
+        struct pollfd pfds[2] = {{ifd, POLLIN, 0}, {sig.fd(), POLLIN, 0}};
+        const int rc = ::poll(pfds, 2, timeout_ms);
+        if (rc < 0) {
             if (errno == EINTR) continue;
-            Logger::err("yay_watch: poll error");
-            break;
+            Logger::err(std::string("watch: poll failed: ") + std::strerror(errno));
+            return 1;
         }
-        if (pfds[1].revents & POLLIN) break;   // stop requested
-        if (!(pfds[0].revents & POLLIN)) continue;
 
-        ssize_t len = read(ifd, buf, sizeof(buf));
-        if (len <= 0) continue;
+        if ((pfds[1].revents & POLLIN) != 0) {
+            sig.drain();
+            static_cast<void>(daemon_util::Signals::take_reload()); // SIGHUP: nothing to reload
+            continue;
+        }
 
-        std::array<bool, kModeCount> triggered{};
-        scan_events(buf, len, triggered);
-
-        bool any_triggered = false;
-        for (bool t : triggered) any_triggered |= t;
-        if (!any_triggered) continue;
-
-        // Debounce: drain further events until quiet for DEBOUNCE_MS.
-        // Handles editors that write multiple events per save, and keeps
-        // scanning the drained events too — a file that changes again
-        // during the debounce window, or a second config file that only
-        // changes a moment later (e.g. a sync tool touching files one at
-        // a time), still gets picked up instead of silently missed.
-        Logger::debug("yay_watch: change detected, debouncing...");
-        bool stopping = false;
-        while (true) {
-            int d = poll(pfds, 2, DEBOUNCE_MS);
-            if (d <= 0) break;
-            if (pfds[1].revents & POLLIN) { stopping = true; break; }
-            const auto drained = read(ifd, buf, sizeof(buf));
-            if (drained > 0) {
-                scan_events(buf, drained, triggered);
+        if ((pfds[0].revents & POLLIN) != 0) {
+            for (;;) {
+                const ssize_t n = ::read(ifd, buf, sizeof(buf));
+                if (n <= 0) break; // EAGAIN / EOF
+                if (!scan_events(buf, n, pending)) {
+                    Logger::err("watch: config directory vanished — exiting");
+                    return 1;
+                }
+                for (std::size_t i = 0; i < kModeCount; ++i) {
+                    if (pending[i] && !any_pending) {
+                        any_pending = true;
+                    }
+                }
+                last_event = Clock::now();
             }
+            continue;
         }
-        if (stopping) break;   // shutting down: don't start an apply now
 
-        for (size_t i = 0; i < kModeCount; ++i) {
-            if (triggered[i]) {
-                spawn_apply(MAPPINGS[i].mode);
+        if (rc == 0 && any_pending) {
+            bool todo[kModeCount];
+            for (std::size_t i = 0; i < kModeCount; ++i) {
+                todo[i] = pending[i];
+                pending[i] = false;
+            }
+            any_pending = false;
+
+            for (std::size_t i = 0; i < kModeCount; ++i) {
+                if (!todo[i]) continue;
+                if (daemon_util::Signals::stop_requested()) break;
+                Logger::info(std::string("watch: change detected -> yay_apply ") + MAPPINGS[i].mode);
+                spawn_apply(sig, MAPPINGS[i].mode);
             }
         }
     }
 
-    Logger::info("yay_watch: stopping");
-    // No inotify_rm_watch(): closing the inotify fd releases every watch, and
-    // the call's second parameter is `int` in glibc but `uint32_t` in bionic,
-    // so there is no spelling of it that is warning-free on both.
-    close(ifd);
-    _exit(0);
+    Logger::info("watch: stopping");
+    return 0;
+}
+
+int cmd_start()
+{
+    const pid_t holder = daemon_util::lock_holder(LOCK_PATH);
+    if (holder > 1) {
+        std::printf("yay_watch: already running (pid %d)\n", static_cast<int>(holder));
+        return 0;
+    }
+    if (!flag_exists(WATCH_CONFIG_FLAG) && !flag_exists(WATCH_CONFIG_FLAG_LEGACY)) {
+        std::puts("yay_watch: not enabled");
+        return 3;
+    }
+    if (!daemon_util::detach_and_run(run_daemon)) {
+        std::fputs("yay_watch: failed to start\n", stderr);
+        return 1;
+    }
+    std::puts("yay_watch: started");
+    return 0;
+}
+
+int cmd_stop()
+{
+    const pid_t holder = daemon_util::lock_holder(LOCK_PATH);
+    if (holder <= 1) {
+        std::puts("yay_watch: not running");
+        return 0;
+    }
+
+    static_cast<void>(::kill(holder, SIGTERM));
+    for (int i = 0; i < 60 && daemon_util::lock_holder(LOCK_PATH) > 1; ++i) {
+        ::poll(nullptr, 0, 100);
+    }
+    if (daemon_util::lock_holder(LOCK_PATH) > 1) {
+        static_cast<void>(::kill(holder, SIGKILL));
+        ::poll(nullptr, 0, 200);
+    }
+    std::puts("yay_watch: stopped");
+    return 0;
+}
+
+} // namespace
+
+int main(int argc, char* argv[])
+{
+    const char* mode = argc > 1 ? argv[1] : "--run";
+
+    if (std::strcmp(mode, "--start") == 0) return cmd_start();
+    if (std::strcmp(mode, "--stop") == 0)  return cmd_stop();
+    if (std::strcmp(mode, "--run") == 0)   return run_daemon();
+
+    std::fprintf(stderr, "usage: %s [--start | --stop | --run]\n", argv[0]);
+    return 64;
 }

@@ -92,7 +92,7 @@
 <script setup>
 import { ref, computed, onActivated } from 'vue'
 import { useHomeStore } from '@/stores/home'
-import { applyFull } from '@/helpers/bridge'
+import { applyFull, describeApply } from '@/helpers/bridge'
 import Ripple from '@/components/ui/Ripple.vue'
 import LoadingSpinner from '@/components/ui/LoadingSpinner.vue'
 import Skeleton from '@/components/ui/Skeleton.vue'
@@ -121,9 +121,10 @@ onActivated(() => store.load())
 async function runFull() {
   applying.value = true
   try {
-    const { errno, stderr } = await applyFull()
-    showToast(errno === 0 ? 'Applied ✓' : `Error: ${stderr}`)
-    if (errno === 0) await store.load({ force: true })
+    const res = await applyFull()
+    showToast(describeApply(res))
+    // exit 1 = partial success: state still changed, so refresh either way
+    if (res.errno === 0 || res.errno === 1) await store.load({ force: true })
   } finally {
     applying.value = false
   }

@@ -152,7 +152,7 @@
 <script setup>
 import { ref, computed, onMounted } from 'vue'
 import { stableKey } from '@/helpers/stableKey'
-import { isValidPackageName } from '@/helpers/bridge'
+import { isValidPackageName, describeApply } from '@/helpers/bridge'
 import { useRulesStore } from '@/stores/rules'
 import ToggleSwitch   from '@/components/ui/ToggleSwitch.vue'
 import Modal          from '@/components/ui/Modal.vue'
@@ -209,8 +209,7 @@ function showToast(msg, ms = 2500) {
 onMounted(() => store.load())
 
 async function saveAndApply() {
-  const { errno, stderr } = await store.saveAndApply()
-  showToast(errno === 0 ? 'Rules applied ✓' : `Error: ${stderr}`)
+  showToast(describeApply(await store.saveAndApply(), 'Rules applied ✓'))
 }
 
 // What this package already has, so the sheet can mark those rows "In rules".

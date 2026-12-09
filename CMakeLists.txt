@@ -80,12 +80,16 @@ set(COMMON_SOURCES
 
 add_executable(yay_apply
     src/main_apply.cpp
+    src/daemon_util.cpp
     ${COMMON_SOURCES}
 )
 
+# yay_watch: resident inotify watcher. It only spawns yay_apply, so it links
+# just the logger and the daemon plumbing — none of the apply machinery.
 add_executable(yay_watch
     src/main_watch.cpp
-    ${COMMON_SOURCES}
+    src/daemon_util.cpp
+    src/logger.cpp
 )
 
 # yay_dns: Auto Private DNS daemon. Deliberately NOT linked against
@@ -215,6 +219,7 @@ target_link_libraries(yay_inspect PRIVATE z)
 # yay_dns stays resident for the whole uptime, so favour size over the last
 # few percent of speed (it is asleep in poll() virtually all the time).
 # Appended after the per-target -O2 above, so it wins for this target only.
+target_compile_options(yay_watch PRIVATE $<$<CONFIG:Release>:-Os>)
 target_compile_options(yay_dns PRIVATE $<$<CONFIG:Release>:-Os>)
 target_compile_options(yay_net PRIVATE $<$<CONFIG:Release>:-Os>)
 

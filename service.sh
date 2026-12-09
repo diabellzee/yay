@@ -1,39 +1,54 @@
 #!/system/bin/sh
 MODDIR=${0%/*}
+YAY=/data/adb/yay
 
 # Wait for full boot
 until [ "$(getprop sys.boot_completed)" = "1" ]; do
-    sleep 3
+    sleep 2
 done
 
-# One-shot: runs, applies, exits. No daemon.
-"$MODDIR/bin/yay_apply" --boot
+# Fresh run.log for this boot (run.log -> .1 -> .2). Done first and on its own,
+# so every daemon below opens the new file and nothing has to wait for the
+# slow apply pass to finish before it can start.
+"$MODDIR/bin/yay_apply" --rotate-log >/dev/null 2>&1
 
-# Optional: start inotify watcher only if user explicitly enables it
-# via sentinel file. Watcher sleeps in poll() with no timeout — zero wakeups.
-#
-# The sentinel lives in /data/adb/yay so it survives module updates. Older
-# versions kept it inside the module dir, which an update wipes; carry such
-# a leftover over once.
+# Watcher sentinel lives in /data/adb/yay so it survives module updates. Older
+# versions kept it inside the module dir, which an update wipes; carry such a
+# leftover over once.
 if [ -f "$MODDIR/enable_watch" ]; then
-    touch /data/adb/yay/enable_watch && rm -f "$MODDIR/enable_watch"
-fi
-if [ -f /data/adb/yay/enable_watch ]; then
-    "$MODDIR/bin/yay_watch" &
+    touch "$YAY/enable_watch" && rm -f "$MODDIR/enable_watch"
 fi
 
-# Auto Private DNS: Wi-Fi -> NextDNS, mobile data -> Cloudflare.
-# Always safe to call: it exits immediately (0 cost) unless
-# /data/adb/yay/config/dns_config.json has "enabled": true, and it
-# detaches itself, so there is no `&` / subshell to manage here.
-# Started AFTER yay_apply on purpose: yay_apply --boot rotates run.log, and
-# the daemon must open the fresh file rather than the rotated one.
+# Optional inotify watcher (only when enabled in the WebUI / sentinel exists).
+# Detaches itself; sleeps in poll() with no timeout — zero wakeups.
+[ -f "$YAY/enable_watch" ] && "$MODDIR/bin/yay_watch" --start >/dev/null 2>&1
+
+# Auto Private DNS: Wi-Fi -> NextDNS, mobile data -> Cloudflare. Exits at once
+# (0 cost) unless dns_config.json has "enabled": true; detaches itself.
 "$MODDIR/bin/yay_dns" --start >/dev/null 2>&1
 
 # Network engine (PingPimp port): profiles, per-app boost/jail, Smart Auto.
-# Same contract as yay_dns: exits immediately unless net_config.json has
-# "enabled": true, detaches itself, event-driven afterwards.
+# Same contract as yay_dns: exits at once unless net_config.json is enabled.
 "$MODDIR/bin/yay_net" --start >/dev/null 2>&1
+
+# One-shot tweaks (I/O scheduler, rules, game downscale). Backgrounded: a slow
+# `cmd package` pass must never delay the daemons above. yay_apply serialises
+# itself with a lock, so overlapping triggers are safe.
+(
+    "$MODDIR/bin/yay_apply" --boot >/dev/null 2>&1
+) &
+
+# Game log cleanup needs credential-encrypted storage, which only appears after
+# the first unlock on a device with a screen lock. Wait for it (up to ~7 min),
+# then clean once.
+(
+    i=0
+    until [ -d /data/media/0/Android/data ] || [ "$i" -ge 90 ]; do
+        sleep 5
+        i=$((i + 1))
+    done
+    "$MODDIR/bin/yay_apply" --cleanup >/dev/null 2>&1
+) &
 
 # EEM (Extended Environment Monitor) undervolt offset.
 # Backgrounded + delayed well past boot_completed.

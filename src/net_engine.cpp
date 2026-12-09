@@ -3,14 +3,14 @@
 #include "exec_util.h"
 #include "logger.h"
 #include "net_presets.h"
+#include "sys_util.h"
 
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
 #include <cstdlib>
-#include <fstream>
 #include <set>
-#include <sstream>
+#include <vector>
 
 #include <dirent.h>
 #include <sys/resource.h>
@@ -23,10 +23,22 @@ constexpr std::string_view kSysNet = "/proc/sys/net/";
 [[nodiscard]]
 std::string slurp(const std::string& path)
 {
-    std::ifstream f(path);
-    std::ostringstream ss;
-    ss << f.rdbuf();
-    return ss.str();
+    return sysutil::read_file(path).value_or(std::string{});
+}
+
+// Whitespace-separated tokens (replaces istringstream >> extraction).
+[[nodiscard]]
+std::vector<std::string> split_ws(std::string_view s)
+{
+    std::vector<std::string> out;
+    std::size_t pos = 0;
+    while (pos < s.size()) {
+        while (pos < s.size() && std::isspace(static_cast<unsigned char>(s[pos])) != 0) ++pos;
+        const std::size_t start = pos;
+        while (pos < s.size() && std::isspace(static_cast<unsigned char>(s[pos])) == 0) ++pos;
+        if (pos > start) out.emplace_back(s.substr(start, pos - start));
+    }
+    return out;
 }
 
 [[nodiscard]]
@@ -72,14 +84,14 @@ std::optional<std::string> NetEngine::settings_get(const char* key) const
     return s;
 }
 
-void NetEngine::settings_put(const char* key, const std::string& value) const
+bool NetEngine::settings_put(const char* key, const std::string& value) const
 {
-    static_cast<void>(run_ok({"cmd", "settings", "put", "global", key, value}));
+    return run_ok({"cmd", "settings", "put", "global", key, value});
 }
 
-void NetEngine::settings_del(const char* key) const
+bool NetEngine::settings_del(const char* key) const
 {
-    static_cast<void>(run_ok({"cmd", "settings", "delete", "global", key}));
+    return run_ok({"cmd", "settings", "delete", "global", key});
 }
 
 // ── profile / tcp ───────────────────────────────────────────────────────────
@@ -172,7 +184,9 @@ void NetEngine::set_ipv6(bool on)
         return;
     }
     std::size_t n = 0;
-    for (const char* scope : {"all", "default", "lo"}) {
+    // "lo" is deliberately left alone: disabling it removes ::1, which
+    // local servers/adb/DevTools rely on, and gains nothing.
+    for (const char* scope : {"all", "default"}) {
         const std::string path = std::string(kSysNet) + "ipv6/conf/" + scope + "/disable_ipv6";
         if (knobs_.set(path, "1", "ipv6") == KnobResult::Applied) ++n;
     }
@@ -224,10 +238,15 @@ void NetEngine::set_irq(bool on)
     }
     const std::string mask = irq_mask_for_cpus(max_cpu);
 
-    std::istringstream in(slurp(root_ + "/proc/interrupts"));
-    std::string line;
+    const std::string interrupts = slurp(root_ + "/proc/interrupts");
     std::size_t n = 0;
-    while (std::getline(in, line)) {
+    std::size_t line_pos = 0;
+    while (line_pos < interrupts.size()) {
+        auto line_end = interrupts.find('\n', line_pos);
+        if (line_end == std::string::npos) line_end = interrupts.size();
+        const std::string line = interrupts.substr(line_pos, line_end - line_pos);
+        line_pos = line_end + 1U;
+
         std::string low = line;
         for (auto& c : low) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
         if (low.find("wlan") == std::string::npos && low.find("rmnet") == std::string::npos &&
@@ -245,32 +264,49 @@ void NetEngine::set_irq(bool on)
     if (n > 0) Logger::info("yay_net: " + std::to_string(n) + " NIC IRQ(s) pinned to mask " + mask);
 }
 
-void NetEngine::set_ksoft(bool on)
+// Raise (raise=true) or put back (raise=false) every ksoftirqd thread.
+// The restore side also works in a FRESH process (`yay_net --restore` from
+// uninstall) that never saw the raise: threads still sitting at -20 are ours
+// by definition (the kernel starts them at nice 0), so they go back to 0.
+std::size_t NetEngine::ksoft_walk(bool raise)
 {
-    if (on == ksoft_applied_) {
-        return;
-    }
     DIR* d = ::opendir((root_ + "/proc").c_str());
-    if (!d) return;
+    if (!d) return 0;
 
     std::size_t n = 0;
     while (const dirent* e = ::readdir(d)) {
         if (!std::isdigit(static_cast<unsigned char>(e->d_name[0]))) continue;
         const int pid = std::atoi(e->d_name);
-        std::string comm = trim_ws(slurp(root_ + "/proc/" + e->d_name + "/comm"));
+        const std::string comm = trim_ws(slurp(root_ + "/proc/" + e->d_name + "/comm"));
         if (comm.rfind("ksoftirqd", 0) != 0) continue;
 
-        if (on) {
-            errno = 0;
-            const int cur = ::getpriority(PRIO_PROCESS, static_cast<id_t>(pid));
-            if (errno != 0) continue;
+        errno = 0;
+        const int cur = ::getpriority(PRIO_PROCESS, static_cast<id_t>(pid));
+        if (errno != 0) continue;
+
+        if (raise) {
             ksoft_orig_.emplace(pid, cur);   // first sighting only
             if (::setpriority(PRIO_PROCESS, static_cast<id_t>(pid), -20) == 0) ++n;
-        } else if (const auto it = ksoft_orig_.find(pid); it != ksoft_orig_.end()) {
-            if (::setpriority(PRIO_PROCESS, static_cast<id_t>(pid), it->second) == 0) ++n;
+        } else {
+            int want = 0;
+            if (const auto it = ksoft_orig_.find(pid); it != ksoft_orig_.end()) {
+                want = it->second;
+            } else if (cur != -20) {
+                continue;   // not raised by us
+            }
+            if (cur != want && ::setpriority(PRIO_PROCESS, static_cast<id_t>(pid), want) == 0) ++n;
         }
     }
     ::closedir(d);
+    return n;
+}
+
+void NetEngine::set_ksoft(bool on)
+{
+    if (on == ksoft_applied_) {
+        return;
+    }
+    const std::size_t n = ksoft_walk(on);
     if (!on) ksoft_orig_.clear();
     ksoft_applied_ = on;
     Logger::info(std::string("yay_net: ksoftirqd priority ") + (on ? "raised" : "restored") + " (" + std::to_string(n) + ")");
@@ -298,42 +334,67 @@ std::string NetEngine::wlan_iface() const
     return found;
 }
 
+// Wi-Fi power-save. The original value is persisted in the Stash so that a
+// later `yay_net --restore` (a different process, maybe after a daemon crash)
+// can still put it back.
 void NetEngine::set_wifi_ps(bool off)
 {
     if (off) {
+        if (iw_missing_) return;
         const std::string ifc = wlan_iface();
-        if (ifc.empty() || iw_missing_) return;
+        if (ifc.empty()) return;
+        if (wps_applied_ && ifc == wps_iface_) return;   // reassert() clears the memo
+
         if (wps_orig_.empty()) {
-            const auto r = exec_cmd({"iw", "dev", ifc, "get", "power_save"}, 5);
-            if (r.exit_code == -1 || r.exit_code == 127) {
-                iw_missing_ = true;
-                Logger::warn("yay_net: `iw` not available on this ROM — Wi-Fi power-save toggle unsupported");
-                return;
+            if (const auto saved = stash_.get("wifi_ps_orig")) {
+                wps_orig_ = *saved;
+            } else {
+                const auto r = exec_cmd({"iw", "dev", ifc, "get", "power_save"}, 5);
+                if (r.exit_code == 127) {   // execvp failed: no `iw` on this ROM
+                    iw_missing_ = true;
+                    Logger::warn("yay_net: `iw` not available on this ROM — Wi-Fi power-save toggle unsupported");
+                    return;
+                }
+                if (r.exit_code != 0) return;   // transient (iface not ready): try again later
+                wps_orig_ = (r.stdout_str.find("off") != std::string::npos) ? "off" : "on";
+                stash_.put("wifi_ps_orig", wps_orig_);
             }
-            wps_orig_ = (r.stdout_str.find("off") != std::string::npos) ? "off" : "on";
         }
         if (run_ok({"iw", "dev", ifc, "set", "power_save", "off"})) {
             if (!wps_applied_) Logger::info("yay_net: Wi-Fi power-save off on " + ifc);
             wps_applied_ = true;
             wps_iface_ = ifc;
         }
-    } else if (wps_applied_) {
-        if (!wps_iface_.empty() && ::access((root_ + "/sys/class/net/" + wps_iface_).c_str(), F_OK) == 0) {
-            static_cast<void>(run_ok({"iw", "dev", wps_iface_, "set", "power_save", wps_orig_.empty() ? "on" : wps_orig_}));
+    } else if (wps_applied_ || stash_.has("wifi_ps_orig")) {
+        const std::string orig = !wps_orig_.empty() ? wps_orig_ : stash_.get("wifi_ps_orig").value_or("on");
+        const std::string ifc = !wps_iface_.empty() ? wps_iface_ : wlan_iface();
+        if (!ifc.empty() && ::access((root_ + "/sys/class/net/" + ifc).c_str(), F_OK) == 0) {
+            static_cast<void>(run_ok({"iw", "dev", ifc, "set", "power_save", orig}));
         }
         wps_applied_ = false;
         wps_orig_.clear();
+        wps_iface_.clear();
+        stash_.erase("wifi_ps_orig");
         Logger::info("yay_net: Wi-Fi power-save restored");
     }
 }
 
 void NetEngine::set_low_latency(bool on)
 {
-    if (on == ll_applied_) {
-        return;
+    if (on) {
+        if (ll_applied_ || ll_failures_ >= 3) return;
+        if (run_ok({"cmd", "wifi", "force-low-latency-mode", "enabled"})) {
+            ll_applied_ = true;
+            stash_.put("ll_on", "1");
+        } else {
+            ++ll_failures_;   // unsupported ROM: stop spawning `cmd wifi` on every apply
+        }
+    } else if (ll_applied_ || stash_.has("ll_on")) {
+        if (run_ok({"cmd", "wifi", "force-low-latency-mode", "disabled"})) {
+            ll_applied_ = false;
+            stash_.erase("ll_on");
+        }
     }
-    static_cast<void>(run_ok({"cmd", "wifi", "force-low-latency-mode", on ? "enabled" : "disabled"}));
-    ll_applied_ = on;
 }
 
 void NetEngine::set_netstats(bool off)
@@ -343,16 +404,21 @@ void NetEngine::set_netstats(bool off)
         if (!stash_.has("netstats_enabled")) {
             stash_.put("netstats_enabled", settings_get("netstats_enabled").value_or("null"));
         }
-        settings_put("netstats_enabled", "0");
-        netstats_applied_ = true;
-        Logger::info("yay_net: network-stats collection off");
+        if (settings_put("netstats_enabled", "0")) {
+            netstats_applied_ = true;
+            Logger::info("yay_net: network-stats collection off");
+        }
     } else if (stash_.has("netstats_enabled")) {
         const std::string orig = stash_.get("netstats_enabled").value_or("null");
-        if (orig == "null") settings_del("netstats_enabled");
-        else settings_put("netstats_enabled", orig);
-        stash_.erase("netstats_enabled");
-        netstats_applied_ = false;
-        Logger::info("yay_net: network-stats collection restored");
+        const bool ok = orig == "null" ? settings_del("netstats_enabled")
+                                       : settings_put("netstats_enabled", orig);
+        // Keep the stash until the write really succeeded: (e.g. system_server
+        // not up yet) the original value must never be forgotten.
+        if (ok) {
+            stash_.erase("netstats_enabled");
+            netstats_applied_ = false;
+            Logger::info("yay_net: network-stats collection restored");
+        }
     }
 }
 
@@ -368,20 +434,24 @@ void NetEngine::set_data_saver(bool on)
             stash_.put("saver_restrict", r.stdout_str.find("enabled") != std::string::npos &&
                                          r.stdout_str.find("disabled") == std::string::npos ? "true" : "false");
         }
-        static_cast<void>(run_ok({"cmd", "netpolicy", "set", "restrict-background", "true"}));
-        settings_put("ingress_rate_limit_bytes_per_second", "1048576");
-        saver_applied_ = true;
-        Logger::info("yay_net: data saver on (background restricted, 1 MB/s ingress cap)");
+        const bool a = run_ok({"cmd", "netpolicy", "set", "restrict-background", "true"});
+        const bool b = settings_put("ingress_rate_limit_bytes_per_second", "1048576");
+        if (a || b) {
+            saver_applied_ = true;
+            Logger::info("yay_net: data saver on (background restricted, 1 MB/s ingress cap)");
+        }
     } else if (stash_.has("saver_restrict") || stash_.has("saver_ingress")) {
-        static_cast<void>(run_ok({"cmd", "netpolicy", "set", "restrict-background",
-                                  stash_.get("saver_restrict").value_or("false")}));
+        const bool a = run_ok({"cmd", "netpolicy", "set", "restrict-background",
+                               stash_.get("saver_restrict").value_or("false")});
         const std::string ing = stash_.get("saver_ingress").value_or("null");
-        if (ing == "null") settings_del("ingress_rate_limit_bytes_per_second");
-        else settings_put("ingress_rate_limit_bytes_per_second", ing);
-        stash_.erase("saver_restrict");
-        stash_.erase("saver_ingress");
-        saver_applied_ = false;
-        Logger::info("yay_net: data saver restored");
+        const bool b = ing == "null" ? settings_del("ingress_rate_limit_bytes_per_second")
+                                     : settings_put("ingress_rate_limit_bytes_per_second", ing);
+        if (a && b) {   // keep the stash until BOTH were really restored
+            stash_.erase("saver_restrict");
+            stash_.erase("saver_ingress");
+            saver_applied_ = false;
+            Logger::info("yay_net: data saver restored");
+        }
     }
 }
 
@@ -447,7 +517,12 @@ void NetEngine::apply(const NetConfig& cfg, std::string_view profile)
 
 void NetEngine::reassert(const NetConfig& cfg)
 {
-    rules_.reassert();
+    // Chains vanished (netd rebuilt the tables)? reassert() forgets its memo
+    // and apply_rules() below rebuilds them. The same call also refreshes the
+    // uid map, so a reinstalled app (new uid) is picked up on the next
+    // network change instead of staying unprotected.
+    static_cast<void>(rules_.reassert());
+    apply_rules(cfg);
     // Drivers re-enable Wi-Fi power-save on every (re)association.
     if (cfg.toggles.wifi_ps_off) {
         wps_applied_ = false;
@@ -460,7 +535,12 @@ void NetEngine::restore_all()
     knobs_.restore_all();
     knobs_.flush();
 
-    set_ksoft(false);
+    // Unconditional on purpose: this may run in a fresh process whose memos
+    // are empty (yay_net --restore). Each of these is driven by persisted
+    // state (Stash) or by the live system, never by in-memory flags alone.
+    static_cast<void>(ksoft_walk(false));
+    ksoft_orig_.clear();
+    ksoft_applied_ = false;
     set_wifi_ps(false);
     set_low_latency(false);
     set_netstats(false);
@@ -485,8 +565,7 @@ Json NetEngine::status() const
     if (const auto cur = knobs_.read("/proc/sys/net/ipv4/tcp_congestion_control")) j["tcp"]["current"] = *cur;
     if (const auto av = knobs_.read("/proc/sys/net/ipv4/tcp_available_congestion_control")) {
         Json arr = Json::array();
-        std::istringstream in(*av);
-        for (std::string a; in >> a;) arr.push_back(a);
+        for (const auto& a : split_ws(*av)) arr.push_back(a);
         j["tcp"]["available"] = arr;
     }
     j["toggles_unsupported"] = Json::array();

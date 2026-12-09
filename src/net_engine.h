@@ -39,6 +39,7 @@ private:
     void set_conntrack(bool on);
     void set_irq(bool on);
     void set_ksoft(bool on);
+    std::size_t ksoft_walk(bool raise);
     void set_wifi_ps(bool off);
     void set_low_latency(bool on);
     void set_netstats(bool off);
@@ -46,8 +47,8 @@ private:
 
     [[nodiscard]] std::string wlan_iface() const;
     [[nodiscard]] std::optional<std::string> settings_get(const char* key) const;
-    void settings_put(const char* key, const std::string& value) const;
-    void settings_del(const char* key) const;
+    [[nodiscard]] bool settings_put(const char* key, const std::string& value) const;
+    [[nodiscard]] bool settings_del(const char* key) const;
 
     KnobStore& knobs_;
     Stash& stash_;
@@ -62,6 +63,7 @@ private:
     // In-memory memo of what we have already asked of exec-based features, so
     // a repeated apply() costs no process spawns.
     bool ll_applied_ = false;
+    int ll_failures_ = 0;                 // `cmd wifi force-low-latency-mode` refusals
     bool wps_applied_ = false;
     std::string wps_orig_;                // "on" / "off" before we touched it
     std::string wps_iface_;               // interface we changed

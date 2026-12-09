@@ -1,9 +1,11 @@
 #include "game_mode.h"
 #include "exec_util.h"
 #include "logger.h"
+#include "sys_util.h"
 #include <dirent.h>
 #include <sys/stat.h>
 #include <cmath>
+#include <string_view>
 #include <cstring>
 #include <string>
 #include <cstdio>
@@ -23,37 +25,57 @@ constexpr std::string_view kAllowedRoots[] = {
     "/data/media/0/Android/obb/",
 };
 
-// A purge target must additionally contain the owning package name as a
-// path segment, so one game's log_dirs entry can't (even by mistake) point
-// at another app's directory under the same allowed root.
-[[nodiscard]]
-bool path_contains_segment(const std::string& path, const std::string& segment) {
-    if (segment.empty()) return false;
+// Recursively delete regular files inside a directory tree, keep dirs intact.
+// Safer than bind-mount: no mount table footprint, game recreates dirs on launch.
+// Caller (apply_game_mode) validates `path` via is_safe_purge_target() first —
+// this function trusts its caller and must never be reachable with an
+// unvalidated path. d_type avoids one lstat() per entry; symlinks and special
+// files are never followed or removed.
+int purge_dir(const std::string& path, int depth = 0) {
+    if (depth > 8) return 0; // guard against pathological nesting
+    sysutil::DirHandle d(opendir(path.c_str()));
+    if (!d.valid()) return 0;
 
-    size_t pos = 0;
-    while ((pos = path.find(segment, pos)) != std::string::npos) {
-        const bool start_ok = (pos == 0) || (path[pos - 1] == '/');
-        const size_t end = pos + segment.size();
-        const bool end_ok = (end == path.size()) || (path[end] == '/');
-        if (start_ok && end_ok) return true;
-        pos += 1;
+    int removed = 0;
+    struct dirent* e;
+    while ((e = readdir(d.get())) != nullptr) {
+        if (e->d_name[0] == '.') continue;
+        const std::string full = path + "/" + e->d_name;
+
+        unsigned char type = e->d_type;
+        if (type == DT_UNKNOWN) {
+            struct stat st;
+            if (lstat(full.c_str(), &st) < 0) continue; // lstat: never follow symlinks
+            type = S_ISREG(st.st_mode) ? DT_REG : (S_ISDIR(st.st_mode) ? DT_DIR : DT_UNKNOWN);
+        }
+
+        if (type == DT_REG) {
+            if (unlink(full.c_str()) == 0) removed++;
+        } else if (type == DT_DIR) {
+            removed += purge_dir(full, depth + 1);
+        }
     }
-    return false;
+    return removed;
 }
 
-// Reject anything that isn't a clean absolute path under an allowed root
-// and scoped to `pkg`. No ".." traversal, no symlink-able ambiguity at the
-// string level (lstat() in purge_dir() handles the filesystem-level
-// symlink case once we're already inside a validated root).
 [[nodiscard]]
+bool valid_package_name(const std::string& pkg) {
+    if (pkg.empty() || pkg.front() == '.' || pkg.back() == '.') return false;
+    for (char c : pkg) {
+        const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                        (c >= '0' && c <= '9') || c == '.' || c == '_';
+        if (!ok) return false;
+    }
+    return pkg.find("..") == std::string::npos;
+}
+
+} // namespace
+
 bool is_safe_purge_target(const std::string& path, const std::string& pkg) {
     if (path.empty() || path[0] != '/') return false;
     if (path.find("..") != std::string::npos) return false;
+    if (!valid_package_name(pkg)) return false;
 
-    // Find the single allowed root this path actually starts with (a path
-    // can only legitimately match one, since the roots are disjoint
-    // prefixes) — avoids re-checking the "must have a segment after <pkg>"
-    // rule against roots that don't even apply to this path.
     std::string_view matched_root;
     for (const auto root : kAllowedRoots) {
         if (path.rfind(root, 0) == 0) {
@@ -63,120 +85,19 @@ bool is_safe_purge_target(const std::string& path, const std::string& pkg) {
     }
     if (matched_root.empty()) return false;
 
-    // Refuse to purge the app's storage root itself or anything too
-    // shallow under it (e.g. "/data/media/0/Android/data/<pkg>" with
-    // nothing after it) — log_dirs should point at a specific subdirectory,
-    // not the whole app data tree.
+    // The package must be the FIRST segment under the root — not merely
+    // "somewhere in the path" — otherwise ".../Android/data/<other.app>/<pkg>/x"
+    // would let one game's entry purge another app's data. And there must be
+    // a real sub-path after it: never the app's storage root itself.
     const std::string remainder = path.substr(matched_root.size());
-    // remainder looks like "<pkg>" or "<pkg>/..." — require a path segment
-    // after <pkg>.
-    const auto slash = remainder.find('/');
-    if (slash == std::string::npos || slash + 1 >= remainder.size()) {
-        return false;
-    }
-
-    return path_contains_segment(path, pkg);
+    const std::string prefix = pkg + "/";
+    if (remainder.rfind(prefix, 0) != 0) return false;
+    if (remainder.size() <= prefix.size()) return false;
+    if (remainder[prefix.size()] == '/') return false; // "<pkg>//..."
+    return true;
 }
 
-// RAII wrapper for DIR* — same rationale as the FileDescriptor wrappers
-// elsewhere in this codebase: without it, an exception thrown mid-loop
-// (e.g. std::string allocation failure) would leak the directory handle,
-// since the original code only closedir()'d on the normal fall-through path.
-// purge_dir() recurses, so this matters more here than a single-level scan:
-// a leak here is a leak per directory level on a wedged recursive call.
-class DirHandle {
-public:
-    explicit DirHandle(DIR* dir = nullptr) noexcept
-        : dir_(dir)
-    {
-    }
-
-    DirHandle(const DirHandle&) = delete;
-    DirHandle& operator=(const DirHandle&) = delete;
-
-    DirHandle(DirHandle&& other) noexcept
-        : dir_(other.release())
-    {
-    }
-
-    DirHandle& operator=(DirHandle&& other) noexcept
-    {
-        if (this != &other) {
-            reset(other.release());
-        }
-        return *this;
-    }
-
-    ~DirHandle() noexcept
-    {
-        reset();
-    }
-
-    [[nodiscard]]
-    DIR* get() const noexcept
-    {
-        return dir_;
-    }
-
-    [[nodiscard]]
-    bool valid() const noexcept
-    {
-        return dir_ != nullptr;
-    }
-
-    [[nodiscard]]
-    DIR* release() noexcept
-    {
-        DIR* d = dir_;
-        dir_ = nullptr;
-        return d;
-    }
-
-    void reset(DIR* dir = nullptr) noexcept
-    {
-        if (dir_ != nullptr) {
-            ::closedir(dir_);
-        }
-        dir_ = dir;
-    }
-
-private:
-    DIR* dir_;
-};
-
-// Recursively delete regular files inside a directory tree, keep dirs intact.
-// Safer than bind-mount: no mount table footprint, game recreates dirs on launch.
-// Caller (apply_game_mode) is responsible for validating `path` via
-// is_safe_purge_target() before this is ever invoked — this function trusts
-// its caller, it does not re-validate, so it must never be made reachable
-// with an unvalidated path.
-int purge_dir(const std::string& path, int depth = 0) {
-    if (depth > 8) return 0; // guard against symlink loops
-    DirHandle d(opendir(path.c_str()));
-    if (!d.valid()) return 0;
-
-    int removed = 0;
-    struct dirent* e;
-    while ((e = readdir(d.get())) != nullptr) {
-        if (e->d_name[0] == '.') continue;
-        std::string full = path + "/" + e->d_name;
-
-        struct stat st;
-        if (lstat(full.c_str(), &st) < 0) continue; // lstat: never follow symlinks
-
-        if (S_ISREG(st.st_mode)) {
-            if (remove(full.c_str()) == 0) removed++;
-        } else if (S_ISDIR(st.st_mode)) {
-            removed += purge_dir(full, depth + 1);
-        }
-        // Symlinks and special files: skip entirely
-    }
-    return removed;
-}
-
-} // namespace
-
-GameResult apply_game_mode(const Json& cfg) {
+GameResult apply_game_mode(const Json& cfg, bool do_downscale, bool do_cleanup) {
     GameResult res;
 
     if (!cfg.contains("games") || !cfg["games"].is_array()) {
@@ -198,6 +119,11 @@ GameResult apply_game_mode(const Json& cfg) {
 
         std::string pkg = game.value("package", "");
         if (pkg.empty()) continue;
+        if (!valid_package_name(pkg)) {
+            Logger::warn("game_mode: skipping malformed package name: " + pkg);
+            res.failed++;
+            continue;
+        }
 
         // === DOWNSCALE via Android GameManager API (API 31+) ===
         // cmd game downscale <factor> <package>
@@ -221,7 +147,7 @@ GameResult apply_game_mode(const Json& cfg) {
         // exit=255 typically means `cmd game` is not available on this ROM/
         // API level — not a hard failure worth retrying. We log stdout so
         // the exact Android error message appears in run.log for diagnosis.
-        if (game.contains("downscale") && !game["downscale"].is_null()) {
+        if (do_downscale && game.contains("downscale") && !game["downscale"].is_null()) {
             std::string fs;
             bool valid = false;
 
@@ -294,7 +220,7 @@ GameResult apply_game_mode(const Json& cfg) {
         // Android/data|obb tree, a path not scoped to this package, a path
         // containing "..", or a path that's just the app root itself with
         // nothing under it, is rejected and logged instead of acted on.
-        if (game.value("cleanup_logs", false)) {
+        if (do_cleanup && game.value("cleanup_logs", false)) {
             if (!game.contains("log_dirs") || !game["log_dirs"].is_array()) continue;
             for (auto& dir_j : game["log_dirs"]) {
                 if (!dir_j.is_string()) continue;
@@ -307,8 +233,9 @@ GameResult apply_game_mode(const Json& cfg) {
                     continue;
                 }
 
+                // lstat: a symlink planted at the log dir must not redirect the purge.
                 struct stat st;
-                if (stat(dir.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) continue;
+                if (lstat(dir.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) continue;
 
                 int n = purge_dir(dir);
                 if (n > 0) {

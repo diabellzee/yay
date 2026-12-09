@@ -1,104 +1,85 @@
 #include "io_scheduler.h"
 #include "exec_util.h"
 #include "logger.h"
+#include "sys_util.h"
+
+#include <algorithm>
+#include <cstring>
 #include <dirent.h>
 #include <string>
-#include <cstring>
 #include <vector>
 
 namespace {
 
-// RAII wrapper for DIR* — same rationale as the FileDescriptor wrappers in
-// exec_util.cpp / hash_util.cpp / logger.cpp / json_config.cpp: without it,
-// an exception thrown mid-loop (e.g. std::string allocation failure) would
-// leak the directory handle since the original code only closedir()'d on
-// the normal fall-through path.
-class DirHandle {
-public:
-    explicit DirHandle(DIR* dir = nullptr) noexcept
-        : dir_(dir)
-    {
-    }
-
-    DirHandle(const DirHandle&) = delete;
-    DirHandle& operator=(const DirHandle&) = delete;
-
-    DirHandle(DirHandle&& other) noexcept
-        : dir_(other.release())
-    {
-    }
-
-    DirHandle& operator=(DirHandle&& other) noexcept
-    {
-        if (this != &other) {
-            reset(other.release());
-        }
-        return *this;
-    }
-
-    ~DirHandle() noexcept
-    {
-        reset();
-    }
-
-    [[nodiscard]]
-    DIR* get() const noexcept
-    {
-        return dir_;
-    }
-
-    [[nodiscard]]
-    bool valid() const noexcept
-    {
-        return dir_ != nullptr;
-    }
-
-    [[nodiscard]]
-    DIR* release() noexcept
-    {
-        DIR* d = dir_;
-        dir_ = nullptr;
-        return d;
-    }
-
-    void reset(DIR* dir = nullptr) noexcept
-    {
-        if (dir_ != nullptr) {
-            ::closedir(dir_);
-        }
-        dir_ = dir;
-    }
-
-private:
-    DIR* dir_;
-};
+constexpr int kMaxReadAheadKb = 4096;
 
 } // namespace
 
-static bool try_write_scheduler(const std::string& qdir, const std::string& sched) {
-    std::string sched_path = qdir + "/scheduler";
-    std::string available  = sysfs_read(sched_path.c_str());
+SchedulerState scheduler_state(std::string_view available, std::string_view sched) noexcept
+{
+    if (sched.empty()) return SchedulerState::Absent;
+
+    size_t pos = 0U;
+    while (pos < available.size()) {
+        while (pos < available.size() && available[pos] == ' ') ++pos;
+        const size_t start = pos;
+        while (pos < available.size() && available[pos] != ' ') ++pos;
+        if (pos == start) break;
+
+        std::string_view token = available.substr(start, pos - start);
+        bool active = false;
+        if (token.size() >= 2U && token.front() == '[' && token.back() == ']') {
+            token = token.substr(1U, token.size() - 2U);
+            active = true;
+        }
+        if (token == sched) {
+            return active ? SchedulerState::Active : SchedulerState::Available;
+        }
+    }
+    return SchedulerState::Absent;
+}
+
+bool is_tunable_block_device(std::string_view dev) noexcept
+{
+    const auto starts = [&](std::string_view p) { return dev.substr(0, p.size()) == p; };
+
+    if (starts("ram") || starts("zram") || starts("dm-") || starts("nbd") || starts("sr")) {
+        return false;
+    }
+    if (starts("mmcblk") &&
+        (dev.find("boot") != std::string_view::npos || dev.find("rpmb") != std::string_view::npos)) {
+        return false;
+    }
+    return true;
+}
+
+namespace {
+
+// Returns true when `sched` is (now) the active scheduler. An already-active
+// scheduler is left alone: re-writing it makes the kernel re-run the elevator
+// switch, which freezes and drains the queue for nothing.
+bool try_write_scheduler(const std::string& qdir, const std::string& sched, bool& wrote)
+{
+    wrote = false;
+    const std::string sched_path = qdir + "/scheduler";
+    const std::string available = sysfs_read(sched_path);
     if (available.empty()) return false;
 
-    // The available-schedulers string looks like "mq-deadline [kyber] cfq".
-    // A naive substring search for "deadline" would match inside "mq-deadline"
-    // and waste a sysfs write that the kernel will reject. Check that the
-    // scheduler name is surrounded by word delimiters (space, '[', ']') or
-    // sits at the string boundary so "deadline" only matches when it is
-    // actually present as its own entry, not as a suffix of another name.
-    const auto pos = available.find(sched);
-    if (pos == std::string::npos) return false;
-    const bool start_ok = (pos == 0) ||
-                          (available[pos - 1] == ' ') ||
-                          (available[pos - 1] == '[');
-    const size_t end = pos + sched.size();
-    const bool end_ok = (end == available.size()) ||
-                        (available[end] == ' ') ||
-                        (available[end] == ']');
-    if (!start_ok || !end_ok) return false;
+    switch (scheduler_state(available, sched)) {
+        case SchedulerState::Absent:
+            return false;
+        case SchedulerState::Active:
+            return true;
+        case SchedulerState::Available:
+            break;
+    }
 
-    return sysfs_write(sched_path.c_str(), sched.c_str());
+    if (!sysfs_write(sched_path, sched)) return false;
+    wrote = true;
+    return true;
 }
+
+} // namespace
 
 IOResult apply_io_scheduler(const Json& cfg) {
     IOResult res;
@@ -111,12 +92,21 @@ IOResult apply_io_scheduler(const Json& cfg) {
             if (s.is_string()) pref_order.push_back(s.get<std::string>());
     }
 
-    // read_ahead_kb: optional, applied to real block devices only
+    // read_ahead_kb: optional, applied to real block devices only. Clamped:
+    // a typo (or a huge value) must not turn into megabytes of read-ahead
+    // per queue.
     std::string read_ahead;
-    if (cfg.contains("read_ahead_kb") && cfg["read_ahead_kb"].is_number_integer())
-        read_ahead = std::to_string(cfg["read_ahead_kb"].get<int>());
+    if (cfg.contains("read_ahead_kb") && cfg["read_ahead_kb"].is_number_integer()) {
+        const int raw = cfg["read_ahead_kb"].get<int>();
+        const int clamped = std::clamp(raw, 0, kMaxReadAheadKb);
+        if (clamped != raw) {
+            Logger::warn("io_scheduler: read_ahead_kb=" + std::to_string(raw) +
+                         " out of range, using " + std::to_string(clamped));
+        }
+        read_ahead = std::to_string(clamped);
+    }
 
-    DirHandle dir(opendir("/sys/block"));
+    sysutil::DirHandle dir(opendir("/sys/block"));
     if (!dir.valid()) {
         Logger::err("io_scheduler: cannot open /sys/block");
         return res;
@@ -126,31 +116,33 @@ IOResult apply_io_scheduler(const Json& cfg) {
     while ((entry = readdir(dir.get())) != nullptr) {
         if (entry->d_name[0] == '.') continue;
 
-        std::string dev  = entry->d_name;
-        std::string qdir = std::string("/sys/block/") + dev + "/queue";
-
-        // Skip virtual/memory-backed devices — schedulers don't apply
-        if (dev.rfind("ram",  0) == 0 ||
-            dev.rfind("zram", 0) == 0 ||
-            dev.rfind("dm-",  0) == 0) {
-            res.skipped++;
-            continue;
-        }
+        const std::string dev = entry->d_name;
+        const std::string qdir = std::string("/sys/block/") + dev + "/queue";
 
         // loop*: no scheduling needed, set none + disable stats
         if (dev.rfind("loop", 0) == 0) {
-            static_cast<void>(sysfs_write(qdir + "/scheduler", "none"));
+            bool wrote = false;
+            if (try_write_scheduler(qdir, "none", wrote)) {
+                res.configured++;
+            }
             static_cast<void>(sysfs_write(qdir + "/iostats", "0"));
             static_cast<void>(sysfs_write(qdir + "/add_random", "0"));
-            res.configured++;
+            continue;
+        }
+
+        // Skip virtual/memory-backed devices and boot/rpmb partitions.
+        if (!is_tunable_block_device(dev)) {
+            res.skipped++;
             continue;
         }
 
         // Real storage: first available scheduler wins
         bool set = false;
-        for (auto& sched : pref_order) {
-            if (try_write_scheduler(qdir, sched)) {
-                Logger::debug("io_scheduler: " + dev + " -> " + sched);
+        for (const auto& sched : pref_order) {
+            bool wrote = false;
+            if (try_write_scheduler(qdir, sched, wrote)) {
+                Logger::debug("io_scheduler: " + dev + " -> " + sched +
+                              (wrote ? "" : " (already active)"));
                 set = true;
                 break;
             }
