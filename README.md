@@ -707,6 +707,23 @@ yay/
   queued, commands time out instead of hanging, the dry-run preview works on the
   unsaved draft and no longer applies anything, honest result toasts, log export
   redacts the NextDNS endpoint.
+- `yay_inspect`: the APK central directory is read with one `pread` (was three
+  per entry — noticeable on game APKs with 10k+ entries; larger or inconsistent
+  directories use the old per-entry path), and the SDK level comes from the
+  property area instead of forking `getprop`.
+- Zygisk module: the `/proc/self/maps` lookup at SystemUI start no longer uses
+  `fgets`+`sscanf` — it streams `read()` chunks and only parses the numeric
+  fields of the one matching line (6–8× less CPU in the parser, verified
+  equivalent to the old code on real and synthetic maps, including lines split
+  across read boundaries). The `transact` hook itself was already at the floor:
+  checked in the generated aarch64 code, a normal transaction costs five
+  instructions and no stack frame.
+- Binaries: `-Os` for `yay_apply`, `-mtune=cortex-a55` (scheduling only — runs on
+  any arm64), no RTTI / no thread-safe statics (no RTTI use, no threads),
+  `--icf=safe` and packed relocations, all probed so an older toolchain still
+  builds. Roughly a third smaller on a host build; fewer page-ins per boot.
+- Zygisk fix: the exact-build gate now runs before any atomic operation, so the
+  LSE-compiled code can never execute on a CPU without LSE.
 - Build: `npm ci` from the lockfile, `yay_watch` links only what it uses, new host
   tests (exec, rules journal end-to-end, game/io helpers), sanitizer-clean.
 

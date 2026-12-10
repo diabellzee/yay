@@ -85,6 +85,11 @@ struct LocalHeaderFixed {
 // unbounded allocation.
 constexpr uint32_t kMaxReasonableEntrySize = 8U * 1024U * 1024U; // 8 MiB
 
+// The central directory is read with ONE pread when it fits this cap (a game
+// APK with ~10k entries is well under 1 MiB) instead of three preads per
+// entry. Larger/odd directories fall back to the per-entry path below.
+constexpr uint32_t kMaxCentralDirBytes = 4U * 1024U * 1024U;
+
 [[nodiscard]]
 bool pread_exact(int fd, void* buf, size_t len, off_t offset) noexcept
 {
@@ -201,17 +206,44 @@ std::optional<std::string> extract_entry(
         return std::nullopt;
     }
 
+    // Bulk-read the central directory when it is plausible and in-bounds.
+    std::vector<uint8_t> cd_buf;
+    const off_t cd_start = static_cast<off_t>(eocd.cd_offset);
+    if (eocd.cd_size > 0U && eocd.cd_size <= kMaxCentralDirBytes
+        && cd_start <= file_size
+        && static_cast<off_t>(eocd.cd_size) <= file_size - cd_start) {
+        try {
+            cd_buf.resize(eocd.cd_size);
+            if (!pread_exact(fd.get(), cd_buf.data(), cd_buf.size(), cd_start)) {
+                cd_buf.clear();
+            }
+        } catch (...) {
+            cd_buf.clear();
+        }
+    }
+    // Serve a read from the bulk buffer when fully inside it, else from disk.
+    const auto read_cd = [&](void* dst, size_t len, off_t off) noexcept -> bool {
+        if (!cd_buf.empty() && off >= cd_start) {
+            const auto rel = static_cast<size_t>(off - cd_start);
+            if (rel <= cd_buf.size() && len <= cd_buf.size() - rel) {
+                std::memcpy(dst, cd_buf.data() + rel, len);
+                return true;
+            }
+        }
+        return pread_exact(fd.get(), dst, len, off);
+    };
+
     off_t cd_pos = eocd.cd_offset;
     for (uint16_t i = 0; i < eocd.cd_records_total; ++i) {
         uint32_t sig = 0;
-        if (!pread_exact(fd.get(), &sig, sizeof(sig), cd_pos)) return std::nullopt;
+        if (!read_cd(&sig, sizeof(sig), cd_pos)) return std::nullopt;
         if (sig != kCentralDirSignature) {
             Logger::warn("zip: central directory entry has bad signature");
             return std::nullopt;
         }
 
         CentralDirFixed cdh{};
-        if (!pread_exact(fd.get(), &cdh, sizeof(cdh), cd_pos + 4)) return std::nullopt;
+        if (!read_cd(&cdh, sizeof(cdh), cd_pos + 4)) return std::nullopt;
 
         const off_t name_off = cd_pos + 4 + static_cast<off_t>(sizeof(cdh));
         const off_t next_pos = name_off
@@ -220,7 +252,7 @@ std::optional<std::string> extract_entry(
         bool match = false;
         if (cdh.name_len == entry_name.size()) {
             std::string name(cdh.name_len, '\0');
-            if (pread_exact(fd.get(), name.data(), cdh.name_len, name_off)
+            if (read_cd(name.data(), cdh.name_len, name_off)
                 && name == entry_name) {
                 match = true;
             }

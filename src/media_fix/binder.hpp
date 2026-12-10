@@ -21,4 +21,13 @@ static_assert(offsetof(PParcel, data_size) == 2 * sizeof(size_t),
 static_assert(sizeof(PParcel) == 3 * sizeof(size_t),
               "Unexpected PParcel prefix size");
 
+// Find the executable mapping of `library_name` (matched on the file's base
+// name) in /proc/self/maps. Streams the file with read(), no stdio / sscanf.
 bool getMapping(const char* library_name, ino_t* inode, dev_t* device);
+
+// Same lookup, streaming from an already-open maps-format fd (does not close it).
+bool findMappingInFd(int fd, const char* library_name, ino_t* inode, dev_t* device);
+
+// Same lookup over an in-memory copy of a maps file (unit tests / benchmarks).
+bool findMappingInText(const char* text, size_t length, const char* library_name,
+                       ino_t* inode, dev_t* device);

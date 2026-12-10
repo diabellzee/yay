@@ -144,6 +144,20 @@ add_executable(yay_inspect
 # Common compiler options
 #
 
+# Tuning / link flags probed once, so a toolchain lacking one still builds.
+include(CheckCXXCompilerFlag)
+include(CheckLinkerFlag)
+
+# Scheduling only, no ISA change: Cortex-A55 is the little core on nearly every
+# Android 12+ arm64 SoC (and the six efficiency cores of the Dimensity 900 this
+# module is tuned for), so this helps there and is harmless everywhere else.
+check_cxx_compiler_flag(-mtune=cortex-a55 YAY_HAS_MTUNE_A55)
+# Fold byte-identical functions (nlohmann/json instantiates many); "safe" only
+# merges functions whose address is never taken. Packed relocations shrink the
+# static-libc++ executables (Android 9+ loader; module requires Android 12).
+check_linker_flag(CXX "-Wl,--icf=safe" YAY_LD_ICF_SAFE)
+check_linker_flag(CXX "-Wl,--pack-dyn-relocs=android" YAY_LD_PACK_RELOCS)
+
 foreach(target
     yay_apply
     yay_watch
@@ -164,6 +178,13 @@ foreach(target
         #
 
         $<$<CONFIG:Release>:-O2>
+        $<$<BOOL:${YAY_HAS_MTUNE_A55}>:-mtune=cortex-a55>
+        -fomit-frame-pointer
+
+        # No RTTI use anywhere (no dynamic_cast / typeid), and every yay binary
+        # is single-threaded, so function-local statics need no init guards.
+        -fno-rtti
+        -fno-threadsafe-statics
 
         #
         # Warnings
@@ -204,6 +225,9 @@ foreach(target
         -Wl,-z,relro
         -Wl,-z,now
         $<$<CONFIG:Release>:-Wl,--strip-all>
+        -Wl,--build-id=none
+        $<$<BOOL:${YAY_LD_ICF_SAFE}>:-Wl,--icf=safe>
+        $<$<BOOL:${YAY_LD_PACK_RELOCS}>:-Wl,--pack-dyn-relocs=android>
     )
 
     target_link_libraries(${target}
@@ -216,9 +240,13 @@ endforeach()
 
 target_link_libraries(yay_inspect PRIVATE z)
 
-# yay_dns stays resident for the whole uptime, so favour size over the last
-# few percent of speed (it is asleep in poll() virtually all the time).
-# Appended after the per-target -O2 above, so it wins for this target only.
+# yay_dns / yay_net / yay_watch stay resident for the whole uptime, so favour
+# size over the last few percent of speed (they sleep in poll() virtually all
+# the time). yay_apply is spawn- and binder-bound, never CPU-bound, so smaller
+# means fewer page-ins per boot. yay_inspect keeps -O2 (zlib + manifest parsing
+# is the one genuinely CPU-heavy path). Appended after the per-target -O2 above,
+# so it wins for these targets only.
+target_compile_options(yay_apply PRIVATE $<$<CONFIG:Release>:-Os>)
 target_compile_options(yay_watch PRIVATE $<$<CONFIG:Release>:-Os>)
 target_compile_options(yay_dns PRIVATE $<$<CONFIG:Release>:-Os>)
 target_compile_options(yay_net PRIVATE $<$<CONFIG:Release>:-Os>)

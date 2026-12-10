@@ -34,6 +34,9 @@
 #include "trackers.h"
 #include "zip_reader.h"
 
+#if __has_include(<sys/system_properties.h>)
+#include <sys/system_properties.h>
+#endif
 #include <algorithm>
 #include <cctype>
 #include <charconv>
@@ -148,13 +151,23 @@ bool valid_package(std::string_view p) noexcept
 [[nodiscard]]
 int device_sdk()
 {
-    const auto r = exec_cmd({"getprop", "ro.build.version.sdk"}, 5);
     int v = 0;
+#if __has_include(<sys/system_properties.h>)
+    // Bionic: read the property in-process — no fork/exec of `getprop`.
+    char value[PROP_VALUE_MAX] = {};
+    if (::__system_property_get("ro.build.version.sdk", value) > 0) {
+        const std::string_view s(value);
+        std::from_chars(s.data(), s.data() + s.size(), v);
+    }
+#else
+    // Host builds (unit tests / CI link check) have no property area.
+    const auto r = exec_cmd({"getprop", "ro.build.version.sdk"}, 5);
     if (r.ok()) {
         std::string_view s = r.stdout_str;
         while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back())) != 0) s.remove_suffix(1U);
         std::from_chars(s.data(), s.data() + s.size(), v);
     }
+#endif
     return v > 0 ? v : 99;   // unknown: show every op rather than hide any
 }
 

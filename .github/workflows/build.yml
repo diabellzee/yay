@@ -72,6 +72,12 @@ jobs:
           g++ -std=c++20 -Isrc -I"$JSON_INC" -Wno-unused-result \
               tests/exec_test.cpp src/exec_util.cpp src/logger.cpp -o /tmp/exec_test
           /tmp/exec_test
+          g++ -std=c++20 -Isrc -Wno-unused-result \
+              tests/zip_bulk_test.cpp src/zip_reader.cpp src/logger.cpp -lz -o /tmp/zip_bulk_test
+          /tmp/zip_bulk_test
+          g++ -std=c++20 -Isrc/media_fix -Wno-unused-result \
+              tests/maps_parse_test.cpp src/media_fix/binder.cpp -o /tmp/maps_parse_test
+          /tmp/maps_parse_test
           g++ -std=c++20 -Isrc -I"$JSON_INC" -Wno-unused-result \
               tests/rules_test.cpp src/rules_engine.cpp src/exec_util.cpp src/hash_util.cpp \
               src/json_config.cpp src/logger.cpp -o /tmp/rules_test

@@ -371,6 +371,13 @@ ALWAYS_INLINE bool isNullMetadataReply(const PParcel* reply) {
     return header == 0;
 }
 
+// Hot path: runs for EVERY Binder transaction made through libbinder in
+// SystemUI. Verified codegen (clang 18, aarch64, this target's flags): the
+// common case (code != 32) is five instructions — adrp/ldr of the original
+// pointer, cmp, b.eq (not taken), br (tail call) — with no stack frame and no
+// stack-protector canary. Keep it that way: do not add locals whose address is
+// taken, or any call, BEFORE the early return; put such work in the code == 32
+// branch below (that branch is rare and may be as heavy as it needs to be).
 HOT int transactHook(void* self, int32_t handle, uint32_t code, void* request,
                      void* reply, uint32_t flags) {
     if (LIKELY(code != kGetMetadataTransactionCode)) {
@@ -442,6 +449,15 @@ COLD bool isSupportedBuild() {
 }
 
 COLD bool run(zygisk::Api* api, JNIEnv* env) {
+    // Gate on the exact build FIRST. This library is compiled for ARMv8.2+LSE,
+    // so its atomic read-modify-writes below are LSE instructions (casal/swpal):
+    // on a CPU without LSE they would raise SIGILL inside SystemUI. Nothing
+    // that could execute one may run before this check has passed.
+    if (!isSupportedBuild()) {
+        LOGE("Unsupported build; refusing to hook");
+        return false;
+    }
+
     uint32_t expected = kInitNotStarted;
     if (!__atomic_compare_exchange_n(&g_cold.init_state, &expected, kInitRunning,
                                      false, __ATOMIC_ACQ_REL,
@@ -455,11 +471,6 @@ COLD bool run(zygisk::Api* api, JNIEnv* env) {
         __atomic_store_n(&g_cold.init_state, kInitFailed, __ATOMIC_RELEASE);
         return false;
     };
-
-    if (!isSupportedBuild()) {
-        LOGE("Unsupported build; refusing to hook");
-        return fail();
-    }
 
     ino_t libbinder_inode = 0;
     dev_t libbinder_device = 0;
