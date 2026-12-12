@@ -1,7 +1,7 @@
 id=yay
 name=yay
-version=v1.7.1
-versionCode=10
+version=v1.7.2
+versionCode=11
 author=uruhara91
-description=System tweaks: I/O scheduler, component disable, appops, game mode, optional auto Private DNS (Wi-Fi/mobile) and a network engine (profiles, per-app boost/isolate). Run-on-demand; no resident process unless the optional watcher or Auto Private DNS is enabled. Includes a fingerprint-locked Zygisk fix for a SystemUI MediaMetadata NPE crash (Infinix X6815B, firmware 231020V486 only — inert no-op elsewhere). v1.3: added Auto Private DNS (yay_dns). v1.4: faster handover, smoother WebUI, watcher flag survives updates. v1.5: network engine (PingPimp port). v1.5.1: Private DNS moved to the Network tab, clean NDK build. v1.6: app browser + per-category inspector for Rules/Games, status-bar fix. v1.7: reversible rules, reliability and efficiency audit. v1.7.1: faster SystemUI hook startup, hardened/leaner binaries, quieter logcat.
+description=System tweaks: I/O scheduler, component disable, appops, game mode, optional auto Private DNS (Wi-Fi/mobile) and a network engine (profiles, per-app boost/isolate). Run-on-demand; no resident process unless the optional watcher or Auto Private DNS is enabled. Includes a fingerprint-locked Zygisk fix for a SystemUI MediaMetadata NPE crash (Infinix X6815B, firmware 231020V486 only — inert no-op elsewhere). v1.3: added Auto Private DNS (yay_dns). v1.4: faster handover, smoother WebUI, watcher flag survives updates. v1.5: network engine (PingPimp port). v1.5.1: Private DNS moved to the Network tab, clean NDK build. v1.6: app browser + per-category inspector for Rules/Games, status-bar fix. v1.7: reversible rules, reliability and efficiency audit. v1.7.1: faster SystemUI hook startup, hardened/leaner binaries, quieter logcat. v1.7.2: leaner and hardened WebUI.
 updateJson=

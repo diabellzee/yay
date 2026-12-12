@@ -3,7 +3,7 @@
     <div class="sticky top-0 z-10 bg-background">
       <div class="max-w-2xl mx-auto px-5 pt-5 pb-3 flex items-center justify-between">
         <h1 class="text-xl font-semibold text-on-surface">yay</h1>
-        <button @click="$router.push('/settings')"
+        <button @click="navigate('/settings')"
           class="w-9 h-9 rounded-full bg-surface-container flex items-center justify-center
                  text-on-surface-variant active:bg-surface-container-high transition-colors">
           <GearIcon />
@@ -58,7 +58,7 @@
               </div>
             </div>
           </Ripple>
-          <Ripple @click="$router.push('/log')" class="md3-list-item w-full">
+          <Ripple @click="navigate('/log')" class="md3-list-item w-full">
             <div class="flex items-center gap-4 px-5 py-4">
               <div class="w-9 h-9 rounded-full bg-primary-container flex items-center justify-center shrink-0">
                 <LogIcon class="text-on-primary-container" :active="true" />
@@ -93,6 +93,7 @@
 import { ref, computed, onActivated } from 'vue'
 import { useHomeStore } from '@/stores/home'
 import { applyFull, describeApply } from '@/helpers/bridge'
+import { navigate } from '@/router/nav'
 import Ripple from '@/components/ui/Ripple.vue'
 import LoadingSpinner from '@/components/ui/LoadingSpinner.vue'
 import Skeleton from '@/components/ui/Skeleton.vue'

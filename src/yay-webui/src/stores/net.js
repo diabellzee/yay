@@ -28,8 +28,10 @@ export const TOGGLES = [
   { key: 'conntrack', title: 'Connection-tracking tuning', desc: 'Bigger table and shorter UDP/TIME_WAIT timeouts.' },
   { key: 'netstats_off', title: 'Stop network-stats collection', desc: 'Disables Android’s traffic accounting. Data-usage screens stop updating.' },
   { key: 'data_saver', title: 'Ultra data saver', desc: 'Restricts background data and caps ingress at 1 MB/s.' },
-  { key: 'irq_affinity', title: 'NIC IRQs on big cores', desc: 'Pins Wi-Fi/modem interrupts to the fast CPU cores. Uses more power.' },
-  { key: 'ksoft_boost', title: 'Boost ksoftirqd priority', desc: 'Gives network softirq threads top priority.' },
+  { key: 'irq_affinity', title: 'NIC IRQs on big cores', desc: 'Pins Wi-Fi/modem interrupts to the fast CPU cores. Uses more power.',
+    caution: 'The big cores also run a game’s main and render threads — this can cause stutter. Leave off unless it measurably helps.' },
+  { key: 'ksoft_boost', title: 'Boost ksoftirqd priority', desc: 'Gives network softirq threads top priority.',
+    caution: 'Under heavy traffic, network processing can preempt game threads and add jitter. Leave off unless it measurably helps.' },
 ]
 
 const DEFAULTS = () => ({

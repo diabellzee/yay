@@ -20,6 +20,19 @@ export default defineConfig({
   plugins: [vue(), tailwindcss(), ViteMinifyPlugin({})],
   define: {
     __YAY_VERSION__: JSON.stringify(moduleVersion()),
+    // The app is Composition-API only (`<script setup>` everywhere; checked in
+    // tests/hardening.test.js), so Vue's Options-API support code is dead
+    // weight. Devtools/hydration diagnostics are never wanted in production.
+    __VUE_OPTIONS_API__: JSON.stringify(false),
+    __VUE_PROD_DEVTOOLS__: JSON.stringify(false),
+    __VUE_PROD_HYDRATION_MISMATCH_DETAILS__: JSON.stringify(false),
+  },
+  // WebView console output lands in logcat (tag "chromium"). Routine
+  // log/debug/info calls are removed from the production bundle; warn/error
+  // stay for real failures.
+  esbuild: {
+    pure: ['console.log', 'console.debug', 'console.info'],
+    drop: ['debugger'],
   },
   resolve: {
     alias: { '@': fileURLToPath(new URL('./src', import.meta.url)) },

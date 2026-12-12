@@ -129,7 +129,27 @@ function fromBase64(b64) {
 }
 
 // ── File I/O ──────────────────────────────────────────────────────────────
+/**
+ * Every path that is ever interpolated into a root shell command goes through
+ * here first. Config paths are constants today, but a command line is the one
+ * place where a future mistake becomes code execution as root — so only plain
+ * absolute paths (letters, digits, `.` `_` `-` `/`) are accepted: no quotes,
+ * `$`, backticks, backslashes, whitespace, newlines or `..`.
+ */
+const SAFE_PATH = /^\/[A-Za-z0-9._/-]+$/
+export function assertSafePath(path) {
+  if (typeof path !== 'string' || !SAFE_PATH.test(path) || path.includes('..')) {
+    throw new Error(`unsafe path rejected: ${JSON.stringify(path)}`)
+  }
+  return path
+}
+
+// http(s) URL made only of characters that are inert inside a double-quoted
+// shell string (no quotes, `$`, backticks, backslashes, whitespace).
+const SAFE_URL = /^https?:\/\/[A-Za-z0-9._~:/?#@!&*+,;=%-]+$/
+
 export async function readFile(path) {
+  assertSafePath(path)
   const fi = findFileInterface()
   if (fi) {
     if (!fi.exists(path)) throw new Error(`readFile: not found: ${path}`)
@@ -157,6 +177,7 @@ export async function readFile(path) {
 }
 
 export async function writeFile(path, content) {
+  assertSafePath(path)
   const fi = findFileInterface()
   if (fi) {
     fi.write(path, content)
@@ -208,6 +229,7 @@ export async function writeFile(path, content) {
 }
 
 export async function fileExists(path) {
+  assertSafePath(path)
   const fi = findFileInterface()
   if (fi) return fi.exists(path)
 
@@ -225,6 +247,9 @@ export async function fileExists(path) {
  * `window.open` in dev.
  */
 export async function openWebsite(link) {
+  if (typeof link !== 'string' || !SAFE_URL.test(link)) {
+    throw new Error(`unsafe link rejected: ${JSON.stringify(link)}`)
+  }
   if (isWebUIX()) {
     try {
       const webui = new WebUI()
@@ -482,6 +507,8 @@ export async function writeConfig(name, obj) {
 // yay_apply exit codes: 0 ok, 1 ran but something failed, 2 config unreadable
 // or invalid, 64 bad usage, 75 busy (another apply holds the lock).
 export async function applyRules(extra = '') {
+  // The only option ever passed through; anything else never reaches the shell.
+  if (extra !== '' && extra !== '--force') throw new Error(`unsupported option: ${JSON.stringify(extra)}`)
   return exec(`${BIN} --rules ${extra}`.trim(), { timeout: APPLY_TIMEOUT_MS })
 }
 
@@ -502,7 +529,7 @@ export async function applyFull() {
  * anything on the device. Returns the plan printed by `yay_apply --dry-run`.
  */
 export async function dryRunRules(configPath) {
-  const cfg = configPath ? ` --config "${configPath}"` : ''
+  const cfg = configPath ? ` --config "${assertSafePath(configPath)}"` : ''
   const { stdout, stderr } = await exec(`${BIN} --rules --dry-run${cfg} 2>&1`, {
     timeout: APPLY_TIMEOUT_MS,
   })
@@ -791,5 +818,19 @@ function mockInspectApp(pkg) {
       { op: 'android:system_alert_window', label: 'Draw over other apps', category: 'UI & Windows', mode: 'default', touched: false },
     ],
     sources: { manifest: true, state: true, appops: true },
+  }
+}
+
+let lastErrorToast = 0
+
+/** User-visible error, rate-limited so a failure loop can't spam the toast. */
+export function notifyError(message) {
+  const now = Date.now()
+  if (now - lastErrorToast < 5000) return
+  lastErrorToast = now
+  try {
+    toast(message)
+  } catch {
+    /* toast is best-effort */
   }
 }

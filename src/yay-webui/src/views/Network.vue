@@ -98,6 +98,7 @@
                 <div class="min-w-0 flex-1">
                   <p class="text-sm font-medium text-on-surface">{{ t.title }}</p>
                   <p class="text-xs text-on-surface-variant mt-0.5">{{ t.desc }}</p>
+                  <p v-if="t.caution" class="text-xs text-error mt-0.5" data-test="toggle-caution">⚠ {{ t.caution }}</p>
                   <p v-if="unsupported(t.key)" class="text-xs text-error mt-0.5">Not available on this ROM</p>
                 </div>
                 <ToggleSwitch :modelValue="store.toggles[t.key]" @update:modelValue="setToggle(t.key, $event)" class="shrink-0" />
@@ -176,6 +177,9 @@ function set(field, value) {
 function setToggle(key, value) {
   store.toggles[key] = value
   store.queueSave()
+  if (value && TOGGLES.find((t) => t.key === key)?.caution) {
+    showToast('Enabled — if games stutter, turn this off first')
+  }
 }
 
 const unsupported = (key) => store.status?.toggles_unsupported?.includes(key)

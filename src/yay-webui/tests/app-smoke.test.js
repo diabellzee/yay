@@ -34,11 +34,11 @@ describe('whole app, every tab', () => {
   it('mounts, navigates all tabs with fade transitions, nav pill follows, no Vue warnings', async () => {
     const { primeConfigs } = await import('@/helpers/bridge')
     primeConfigs()
-    const { default: router } = await import('@/router')
+    const nav = await import('@/router/nav')
     const { default: App } = await import('@/App.vue')
-    router.push('/'); await router.isReady()
+    await nav.navigate('/')
     const pinia = createPinia()
-    const w = mount(App, { global: { plugins: [pinia, router] }, attachTo: document.body })
+    const w = mount(App, { global: { plugins: [pinia] }, attachTo: document.body })
 
     // Home: version injected from module.prop (mocked define = 9.9.9), data arrived
     await waitFor(() => {
@@ -49,7 +49,7 @@ describe('whole app, every tab', () => {
 
     const tabs = [['/rules', 'Rules'], ['/games', 'Games'], ['/net', 'Network'], ['/io', 'I/O'], ['/log', 'Log'], ['/', 'Home'], ['/net', 'Network'], ['/rules', 'Rules']]
     for (const [path, label] of tabs) {
-      await router.push(path)
+      await nav.navigate(path)
       await waitFor(() => {
         const on = [...document.querySelectorAll('.nav-item')].filter((a) => a.querySelector('.nav-pill.on'))
         expect(on.length).toBe(1)
@@ -91,7 +91,7 @@ describe('whole app, every tab', () => {
     expect(rules.components.at(-1).action).toBe('disable')
 
     // Games: + -> app picker -> the usual form, already filled in
-    await router.push('/games')
+    await nav.navigate('/games')
     await waitFor(() => expect(document.querySelectorAll('main .page').length).toBe(1))
     const gamesBtn = await waitFor(() => { const b = document.querySelector('button[aria-label="Add game"]'); expect(b).not.toBeNull(); return b })
     gamesBtn.click()
@@ -107,7 +107,7 @@ describe('whole app, every tab', () => {
     expect(games.games.at(-1).package).toBe('com.whatsapp')
 
     // Network tab: Private DNS lives here now, engine off by default
-    await router.push('/net')
+    await nav.navigate('/net')
     await waitFor(() => {
       expect(document.body.textContent).toContain('Auto Private DNS')
       expect(document.body.textContent).toContain('Wi-Fi provider preset')
@@ -116,6 +116,12 @@ describe('whole app, every tab', () => {
       expect(document.body.textContent).toContain('Disable IPv6')
       expect(document.querySelector('.skeleton')).toBeNull()
     })
+    // The two toggles that can add jitter in games carry a visible caution
+    // (and only those two).
+    const cautions = [...document.querySelectorAll('[data-test="toggle-caution"]')].map((e) => e.textContent)
+    expect(cautions.length).toBe(2)
+    expect(cautions.some((c) => c.includes('main and render threads'))).toBe(true)
+    expect(cautions.some((c) => c.includes('preempt game threads'))).toBe(true)
     expect(document.querySelector('.opacity-45')).not.toBeNull()   // engine off -> dimmed + pointer-events-none
     // the DNS card is NOT inside the dimmed engine group: it works on its own
     expect(document.querySelector('.opacity-45 [data-test="dns-card"]')).toBeNull()
@@ -129,7 +135,7 @@ describe('whole app, every tab', () => {
     })
 
     // Settings no longer carries any DNS UI
-    await router.push('/settings')
+    await nav.navigate('/settings')
     await waitFor(() => {
       expect(document.querySelectorAll('main .page').length).toBe(1)
       expect(document.body.textContent).toContain('Diagnostics')

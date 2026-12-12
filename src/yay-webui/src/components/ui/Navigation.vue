@@ -7,7 +7,9 @@
       paddingBottom: 'var(--inset-bottom)',
     }">
     <div class="w-full h-16 flex items-center justify-around md:h-auto md:flex-col md:gap-2 md:py-6">
-      <router-link v-for="item in items" :key="item.path" :to="item.path"
+      <a v-for="item in items" :key="item.path" :href="item.path"
+        :aria-current="active(item) ? 'page' : undefined"
+        @click.prevent="navigate(item.path)"
         class="nav-item flex-1 flex flex-col items-center justify-center gap-1 py-1 md:flex-none md:w-full
                text-xs font-medium transition-colors duration-200 no-underline"
         :class="active(item) ? 'text-on-surface' : 'text-on-surface-variant'">
@@ -16,14 +18,14 @@
           <component :is="item.icon" :active="active(item)" class="relative" />
         </div>
         <span>{{ item.label }}</span>
-      </router-link>
+      </a>
     </div>
   </nav>
 </template>
 
 <script setup>
 import { ref, onMounted, onBeforeUnmount } from 'vue'
-import { useRoute } from 'vue-router'
+import { route, navigate } from '@/router/nav'
 import IconHome from '@/components/icons/Home.vue'
 import IconRules from '@/components/icons/Rules.vue'
 import IconGame from '@/components/icons/Game.vue'
@@ -31,7 +33,6 @@ import IconIo from '@/components/icons/Io.vue'
 import IconLog from '@/components/icons/Log.vue'
 import IconNet from '@/components/icons/Network.vue'
 
-const route = useRoute()
 const navEl = ref(null)
 let ro = null
 
@@ -45,7 +46,7 @@ const items = [
 ]
 
 const active = (item) =>
-  item.path === '/' ? route.path === '/' : route.path.startsWith(item.path)
+  item.path === '/' ? route.value.path === '/' : route.value.path.startsWith(item.path)
 
 onMounted(() => {
   ro = new ResizeObserver(([e]) => {

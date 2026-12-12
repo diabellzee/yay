@@ -673,6 +673,32 @@ yay/
 
 ## Changelog
 
+**v1.7.2** — WebUI (no engine changes)
+- **13% smaller bundle** (216 → 187 KB; gzip 74 → 63 KB): `vue-router` replaced by a
+  60-line history-based navigator (same URLs, back gesture and WebUI X exit
+  behaviour; unknown paths such as the host's `/index.html` still land on Home),
+  and Vue's Options-API support compiled out (the app is Composition-API only,
+  enforced by a test). One dependency fewer.
+- **Shell-injection guards.** Every path interpolated into a root command must be
+  a plain absolute path (no quotes, `$`, backticks, whitespace, `..`), URLs must be
+  plain http(s), and `applyRules` accepts only `""` or `--force`. Hostile input is
+  rejected before it reaches the shell (tested).
+- **Static guards** in the test suite: no `v-html`/`innerHTML`/`eval` anywhere
+  (package and component names come from third-party APKs and are rendered as
+  text only).
+- **Robustness.** A global error/unhandled-rejection handler logs and shows a
+  rate-limited toast instead of leaving a stuck or blank UI.
+- **Footprint.** Production builds strip `console.log/debug/info` (WebView console
+  output ends up in logcat); `console.warn/error` remain.
+- **Network tab:** the two toggles that can add jitter in games (*NIC IRQs on big
+  cores*, *Boost ksoftirqd priority*) now carry a visible caution and a toast when
+  enabled. They remain off by default.
+- Not added on purpose: a Content-Security-Policy. The UI loads host-provided CSS
+  from the manager's virtual origin and the managers differ in how they inject
+  their JS bridge; a wrong policy would blank the UI and cannot be verified
+  without each manager. Nothing in the UI renders untrusted strings as markup, so
+  the remaining benefit is small.
+
 **v1.7.1** — hot-path startup, footprint and build hardening (no behaviour changes)
 - `yay_inspect`: the APK central directory is read with one `pread` (was three
   per entry — noticeable on game APKs with 10k+ entries; larger or inconsistent
