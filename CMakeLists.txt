@@ -152,11 +152,30 @@ include(CheckLinkerFlag)
 # Android 12+ arm64 SoC (and the six efficiency cores of the Dimensity 900 this
 # module is tuned for), so this helps there and is harmless everywhere else.
 check_cxx_compiler_flag(-mtune=cortex-a55 YAY_HAS_MTUNE_A55)
+# Hardening (probed, so an older toolchain still builds):
+#  * zero-initialise automatic variables: an uninitialised read becomes 0, not
+#    stack garbage. These binaries are spawn/IO-bound, so the cost is nil.
+#  * PAC/BTI landing pads: encoded in the NOP hint space, so they are harmless
+#    on CPUs without the feature (incl. the Dimensity 900's A78/A55) and active
+#    on newer Android 12+ SoCs that have it.
+check_cxx_compiler_flag(-ftrivial-auto-var-init=zero YAY_HAS_AUTOINIT)
+check_cxx_compiler_flag(-mbranch-protection=standard YAY_HAS_BRANCH_PROT)
 # Fold byte-identical functions (nlohmann/json instantiates many); "safe" only
 # merges functions whose address is never taken. Packed relocations shrink the
 # static-libc++ executables (Android 9+ loader; module requires Android 12).
 check_linker_flag(CXX "-Wl,--icf=safe" YAY_LD_ICF_SAFE)
 check_linker_flag(CXX "-Wl,--pack-dyn-relocs=android" YAY_LD_PACK_RELOCS)
+# 16 KiB segment alignment: required to load on arm64 kernels built with 16 KiB
+# pages (Android 15+ on some devices) and harmless on the 4 KiB-page kernel of
+# the Dimensity 900 (a larger p_align is always valid). Costs only zero padding
+# in the file; untouched pages are never read. NDK r28+ does this by default.
+check_linker_flag(CXX "-Wl,-z,max-page-size=16384" YAY_LD_PAGE16K)
+
+# Make the probe results visible in the build log: a flag a given NDK does not
+# support is skipped silently otherwise.
+message(STATUS "yay flags: mtune_a55=${YAY_HAS_MTUNE_A55} auto_var_init=${YAY_HAS_AUTOINIT} "
+               "branch_prot=${YAY_HAS_BRANCH_PROT} icf_safe=${YAY_LD_ICF_SAFE} "
+               "pack_relocs=${YAY_LD_PACK_RELOCS} page16k=${YAY_LD_PAGE16K}")
 
 foreach(target
     yay_apply
@@ -179,6 +198,8 @@ foreach(target
 
         $<$<CONFIG:Release>:-O2>
         $<$<BOOL:${YAY_HAS_MTUNE_A55}>:-mtune=cortex-a55>
+        $<$<BOOL:${YAY_HAS_AUTOINIT}>:-ftrivial-auto-var-init=zero>
+        $<$<BOOL:${YAY_HAS_BRANCH_PROT}>:-mbranch-protection=standard>
         -fomit-frame-pointer
 
         # No RTTI use anywhere (no dynamic_cast / typeid), and every yay binary
@@ -228,6 +249,7 @@ foreach(target
         -Wl,--build-id=none
         $<$<BOOL:${YAY_LD_ICF_SAFE}>:-Wl,--icf=safe>
         $<$<BOOL:${YAY_LD_PACK_RELOCS}>:-Wl,--pack-dyn-relocs=android>
+        $<$<BOOL:${YAY_LD_PAGE16K}>:-Wl,-z,max-page-size=16384>
     )
 
     target_link_libraries(${target}
@@ -347,6 +369,7 @@ target_compile_options(systemui_media_fix PRIVATE
 target_link_options(systemui_media_fix PRIVATE
     -Wl,--strip-debug
     -Wl,-z,separate-code
+    $<$<BOOL:${YAY_LD_PAGE16K}>:-Wl,-z,max-page-size=16384>
     -Wl,--pack-dyn-relocs=android
     -Wl,--gc-sections
     -Wl,--icf=all

@@ -28,6 +28,7 @@
 #include "logger.h"
 #include "netlink_util.h"
 
+#include <sys/stat.h>
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -720,6 +721,9 @@ int cmd_status()
 
 int main(int argc, char* argv[])
 {
+    // Everything yay creates (logs, caches, status files) is root-only by default.
+    ::umask(077);
+
     const char* arg = (argc > 1) ? argv[1] : "--run";
 
     if (std::strcmp(arg, "--run") == 0 || std::strcmp(arg, "--daemon") == 0) {

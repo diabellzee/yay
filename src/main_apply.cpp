@@ -243,6 +243,9 @@ void maybe_fstrim()
 // ─── entry point ─────────────────────────────────────────────────────────────
 int main(int argc, char* argv[])
 {
+    // Everything yay creates (logs, caches, status files) is root-only by default.
+    ::umask(077);
+
     Mode mode = Mode::None;
     bool force = false;
     bool dry_run = false;

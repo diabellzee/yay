@@ -11,6 +11,7 @@
 #include "daemon_util.h"
 #include "logger.h"
 
+#include <sys/stat.h>
 #include <cerrno>
 #include <chrono>
 #include <climits>
@@ -279,6 +280,9 @@ int cmd_stop()
 
 int main(int argc, char* argv[])
 {
+    // Everything yay creates (logs, caches, status files) is root-only by default.
+    ::umask(077);
+
     const char* mode = argc > 1 ? argv[1] : "--run";
 
     if (std::strcmp(mode, "--start") == 0) return cmd_start();

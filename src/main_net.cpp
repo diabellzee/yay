@@ -687,6 +687,9 @@ int cmd_selftest()
 
 int main(int argc, char* argv[])
 {
+    // Everything yay creates (logs, caches, status files) is root-only by default.
+    ::umask(077);
+
     const char* arg = (argc > 1) ? argv[1] : "--run";
     if (!std::strcmp(arg, "--run") || !std::strcmp(arg, "--daemon")) return run_daemon();
     if (!std::strcmp(arg, "--start"))    return cmd_start();

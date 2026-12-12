@@ -258,6 +258,10 @@ void Logger::log(
         }
 
 #if YAY_HAS_ANDROID_LOG
+        // Routine INFO lines stay in run.log (root-only). logcat — a shared,
+        // observable channel that also costs a logd round-trip per line — only
+        // carries warnings/errors, unless debug logging is switched on.
+        if (level >= LogLevel::WARN || log_state.debug) {
         const size_t capped_size = std::min(
             msg.size(),
             static_cast<size_t>(std::numeric_limits<int>::max()));
@@ -267,6 +271,7 @@ void Logger::log(
             "%.*s",
             static_cast<int>(capped_size),
             msg.data());
+        }
 #endif
 
         write_file_log(log_state, level, msg, location);

@@ -34,6 +34,7 @@
 #include "trackers.h"
 #include "zip_reader.h"
 
+#include <sys/stat.h>
 #if __has_include(<sys/system_properties.h>)
 #include <sys/system_properties.h>
 #endif
@@ -428,6 +429,9 @@ int run_appops_catalog()
 
 int main(int argc, char* argv[])
 {
+    // Everything yay creates (logs, caches, status files) is root-only by default.
+    ::umask(077);
+
     Logger::init("yay_inspect"); // logcat only — this never touches run.log
 
     if (argc < 2) {

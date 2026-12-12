@@ -355,8 +355,9 @@ yay_dns --status   # JSON: running, network, current Private DNS, hosts
 yay_dns            # foreground
 ```
 
-Logs go to `run.log` / `adb logcat -s yay_dns`, and only on actual state
-changes (switch, manual override detected, resume).
+Logs go to `run.log`, and only on actual state changes (switch, manual
+override detected, resume). logcat only receives warnings/errors (tag `yay_dns`);
+`touch /data/adb/yay/debug` sends everything there too.
 
 ### Limitations
 
@@ -672,6 +673,35 @@ yay/
 
 ## Changelog
 
+**v1.7.1** — hot-path startup, footprint and build hardening (no behaviour changes)
+- `yay_inspect`: the APK central directory is read with one `pread` (was three
+  per entry — noticeable on game APKs with 10k+ entries; larger or inconsistent
+  directories use the old per-entry path), and the SDK level comes from the
+  property area instead of forking `getprop`.
+- Footprint: routine INFO logging no longer goes to logcat (a shared channel;
+  warnings/errors still do, full output with the debug flag), every binary sets
+  `umask 077`, config files are `0600`, and binaries are built with
+  zero-initialised locals and PAC/BTI landing pads (probed; no-op on CPUs
+  without them). Nothing yay creates is visible to apps: no mounts
+  (`skip_mount`), no files outside `/data/adb`, no app-readable properties named
+  after the module, and the Zygisk library is unloaded from every process except
+  SystemUI.
+- Zygisk module: the `/proc/self/maps` lookup at SystemUI start no longer uses
+  `fgets`+`sscanf` — it streams `read()` chunks and only parses the numeric
+  fields of the one matching line (6–8× less CPU in the parser, verified
+  equivalent to the old code on real and synthetic maps, including lines split
+  across read boundaries). The `transact` hook itself was already at the floor:
+  checked in the generated aarch64 code, a normal transaction costs five
+  instructions and no stack frame.
+- Binaries: `-Os` for `yay_apply`, `-mtune=cortex-a55` (scheduling only — runs on
+  any arm64), no RTTI / no thread-safe statics (no RTTI use, no threads),
+  `--icf=safe` and packed relocations, all probed so an older toolchain still
+  builds. Roughly a third smaller on a host build; fewer page-ins per boot.
+- Zygisk fix: the exact-build gate now runs before any atomic operation, so the
+  LSE-compiled code can never execute on a CPU without LSE.
+- Build: 16 KiB segment alignment (loads on 16 KiB-page arm64 kernels too; harmless
+  on 4 KiB), and the CMake log now prints which probed flags the NDK accepted.
+
 **v1.7** — reliability / efficiency audit
 - **Rules are reversible.** A journal records what was applied; removing a rule or
   switching it off now reverts it, `yay_apply --revert` undoes everything, and the
@@ -707,23 +737,6 @@ yay/
   queued, commands time out instead of hanging, the dry-run preview works on the
   unsaved draft and no longer applies anything, honest result toasts, log export
   redacts the NextDNS endpoint.
-- `yay_inspect`: the APK central directory is read with one `pread` (was three
-  per entry — noticeable on game APKs with 10k+ entries; larger or inconsistent
-  directories use the old per-entry path), and the SDK level comes from the
-  property area instead of forking `getprop`.
-- Zygisk module: the `/proc/self/maps` lookup at SystemUI start no longer uses
-  `fgets`+`sscanf` — it streams `read()` chunks and only parses the numeric
-  fields of the one matching line (6–8× less CPU in the parser, verified
-  equivalent to the old code on real and synthetic maps, including lines split
-  across read boundaries). The `transact` hook itself was already at the floor:
-  checked in the generated aarch64 code, a normal transaction costs five
-  instructions and no stack frame.
-- Binaries: `-Os` for `yay_apply`, `-mtune=cortex-a55` (scheduling only — runs on
-  any arm64), no RTTI / no thread-safe statics (no RTTI use, no threads),
-  `--icf=safe` and packed relocations, all probed so an older toolchain still
-  builds. Roughly a third smaller on a host build; fewer page-ins per boot.
-- Zygisk fix: the exact-build gate now runs before any atomic operation, so the
-  LSE-compiled code can never execute on a CPU without LSE.
 - Build: `npm ci` from the lockfile, `yay_watch` links only what it uses, new host
   tests (exec, rules journal end-to-end, game/io helpers), sanitizer-clean.
 

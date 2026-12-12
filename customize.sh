@@ -26,6 +26,7 @@ for f in rules.json game_config.json io_config.json dns_config.json net_config.j
     if [ ! -f "$CFG_DIR/$f" ]; then
         if [ -f "$MODDIR/config/$f" ]; then
             cp "$MODDIR/config/$f" "$CFG_DIR/$f"
+            chmod 600 "$CFG_DIR/$f"
             ui_print "  installed default $f"
         fi
     else
