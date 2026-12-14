@@ -91,6 +91,7 @@
 
 <script setup>
 import { ref, computed, onActivated } from 'vue'
+import { useToast } from '@/helpers/useToast'
 import { useHomeStore } from '@/stores/home'
 import { applyFull, describeApply } from '@/helpers/bridge'
 import { navigate } from '@/router/nav'
@@ -105,16 +106,12 @@ import LogIcon from '@/components/icons/Log.vue'
 
 const store = useHomeStore()
 const applying = ref(false)
-const toast = ref('')
+const { toast, showToast } = useToast(2500)
 
 const ioInfoText = computed(() =>
   store.schedulerPreference.length ? store.schedulerPreference.join(' / ') : 'not configured',
 )
 
-function showToast(msg, ms = 2500) {
-  toast.value = msg
-  setTimeout(() => (toast.value = ''), ms)
-}
 
 // Fires on first mount AND every time the keep-alive'd tab is shown again.
 onActivated(() => store.load())

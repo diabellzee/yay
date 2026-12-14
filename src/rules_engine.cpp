@@ -3,6 +3,7 @@
 #include "hash_util.h"
 #include "logger.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <ctime>
 #include <optional>
@@ -117,26 +118,32 @@ bool command_ok(const RuleEntry& e, const ExecResult& r)
 [[nodiscard]]
 std::optional<std::vector<RuleEntry>> load_journal(std::string_view path)
 {
-    const auto j = load_json(path);
-    if (!j || !j->is_object() || !j->contains("entries") || !(*j)["entries"].is_array()) {
+    // A corrupt or hand-edited journal must degrade to "no journal" (full
+    // apply), never to an exception that fails every future run.
+    try {
+        const auto j = load_json(path);
+        if (!j || !j->is_object() || !j->contains("entries") || !(*j)["entries"].is_array()) {
+            return std::nullopt;
+        }
+
+        std::vector<RuleEntry> out;
+        for (const auto& item : (*j)["entries"]) {
+            if (!item.is_object()) continue;
+            RuleEntry e;
+            const std::string k = json_str(item, "k");
+            if (k != "c" && k != "o") continue;
+            e.kind = k[0];
+            e.pkg = json_str(item, "p");
+            e.target = json_str(item, "t");
+            e.value = json_str(item, "a");
+            e.tries = static_cast<int>(std::clamp<long long>(json_int(item, "n", 0), 0, kMaxRevertTries));
+            if (e.pkg.empty() || e.target.empty() || e.value.empty()) continue;
+            out.push_back(std::move(e));
+        }
+        return out;
+    } catch (...) {
         return std::nullopt;
     }
-
-    std::vector<RuleEntry> out;
-    for (const auto& item : (*j)["entries"]) {
-        if (!item.is_object()) continue;
-        RuleEntry e;
-        const std::string k = item.value("k", "");
-        if (k != "c" && k != "o") continue;
-        e.kind = k[0];
-        e.pkg = item.value("p", "");
-        e.target = item.value("t", "");
-        e.value = item.value("a", "");
-        e.tries = item.value("n", 0);
-        if (e.pkg.empty() || e.target.empty() || e.value.empty()) continue;
-        out.push_back(std::move(e));
-    }
-    return out;
 }
 
 [[nodiscard]]
@@ -200,11 +207,11 @@ std::vector<RuleEntry> desired_entries(const Json& cfg, int* invalid, int* dupli
 
     if (cfg.contains("components") && cfg["components"].is_array()) {
         for (const auto& entry : cfg["components"]) {
-            if (!entry.is_object() || !entry.value("enabled", true)) continue;
+            if (!entry.is_object() || !json_bool(entry, "enabled", true)) continue;
 
-            const std::string pkg = entry.value("package", "");
-            const std::string comp = entry.value("component", "");
-            const std::string act = entry.value("action", "disable");
+            const std::string pkg = json_str(entry, "package");
+            const std::string comp = json_str(entry, "component");
+            const std::string act = json_str(entry, "action", "disable");
             if (pkg.empty() || comp.empty()) continue;
 
             if (!looks_like_valid_identifier(pkg) || !looks_like_valid_identifier(comp)) {
@@ -229,10 +236,10 @@ std::vector<RuleEntry> desired_entries(const Json& cfg, int* invalid, int* dupli
 
     if (cfg.contains("appops") && cfg["appops"].is_array()) {
         for (const auto& entry : cfg["appops"]) {
-            if (!entry.is_object() || !entry.value("enabled", true)) continue;
+            if (!entry.is_object() || !json_bool(entry, "enabled", true)) continue;
 
-            const std::string pkg = entry.value("package", "");
-            const std::string mode = entry.value("mode", "ignore");
+            const std::string pkg = json_str(entry, "package");
+            const std::string mode = json_str(entry, "mode", "ignore");
             if (pkg.empty() || mode.empty()) continue;
 
             if (!looks_like_valid_identifier(pkg) || !looks_like_valid_mode(mode)) {

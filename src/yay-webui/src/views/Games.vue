@@ -161,6 +161,7 @@
 
 <script setup>
 import { ref, reactive, computed, onMounted } from 'vue'
+import { useToast } from '@/helpers/useToast'
 import { stableKey } from '@/helpers/stableKey'
 import { useGamesStore } from '@/stores/games'
 import Ripple        from '@/components/ui/Ripple.vue'
@@ -181,7 +182,7 @@ import ChevronRightIcon from '@/components/icons/ChevronRight.vue'
 const store     = useGamesStore()
 const editModal = ref(false)
 const editIdx   = ref(null)
-const toast     = ref('')
+const { toast, showToast } = useToast(2500)
 const form      = reactive({ package: '', note: '', downscale: 0.7, cleanup_logs: false, logDirsRaw: '' })
 
 // Exactly what `cmd game downscale` (the legacy GameManager shell command
@@ -243,7 +244,6 @@ function downscaleBadgeClass(d) {
   return 'bg-error/15 text-error'
 }
 
-function showToast(msg) { toast.value = msg; setTimeout(() => (toast.value = ''), 2500) }
 onMounted(() => store.load())
 
 // Add flow: FAB -> app picker -> the usual game form with the app filled in.

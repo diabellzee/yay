@@ -97,8 +97,8 @@ IOResult apply_io_scheduler(const Json& cfg) {
     // per queue.
     std::string read_ahead;
     if (cfg.contains("read_ahead_kb") && cfg["read_ahead_kb"].is_number_integer()) {
-        const int raw = cfg["read_ahead_kb"].get<int>();
-        const int clamped = std::clamp(raw, 0, kMaxReadAheadKb);
+        const long long raw = cfg["read_ahead_kb"].get<long long>();
+        const int clamped = static_cast<int>(std::clamp<long long>(raw, 0, kMaxReadAheadKb));
         if (clamped != raw) {
             Logger::warn("io_scheduler: read_ahead_kb=" + std::to_string(raw) +
                          " out of range, using " + std::to_string(clamped));

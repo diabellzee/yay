@@ -7,6 +7,53 @@
 
 using Json = nlohmann::json;
 
+// Non-throwing field readers for hand-edited / possibly corrupt JSON.
+//
+// nlohmann's Json::value() and get<T>() THROW on a type mismatch
+// ("enabled": 1, "package": true, ...). Inside a noexcept function that is
+// std::terminate; elsewhere it aborts a whole apply pass over one bad entry.
+// These return the default instead, so a wrong-typed field degrades to "not
+// set". Use json_has_type_error() when a wrong type must be rejected instead.
+[[nodiscard]]
+inline std::string json_str(const Json& obj, const char* key, std::string def = {}) noexcept
+{
+    try {
+        const auto it = obj.find(key);
+        if (it != obj.end() && it->is_string()) return it->get<std::string>();
+    } catch (...) {
+    }
+    return def;
+}
+
+[[nodiscard]]
+inline bool json_bool(const Json& obj, const char* key, bool def) noexcept
+{
+    const auto it = obj.find(key);
+    return (it != obj.end() && it->is_boolean()) ? it->get<bool>() : def;
+}
+
+[[nodiscard]]
+inline long long json_int(const Json& obj, const char* key, long long def) noexcept
+{
+    const auto it = obj.find(key);
+    return (it != obj.end() && it->is_number_integer()) ? it->get<long long>() : def;
+}
+
+// True when `key` is present but NOT of the expected kind (e.g. "enabled": 1).
+[[nodiscard]]
+inline bool json_wrong_bool(const Json& obj, const char* key) noexcept
+{
+    const auto it = obj.find(key);
+    return it != obj.end() && !it->is_boolean();
+}
+
+[[nodiscard]]
+inline bool json_wrong_string(const Json& obj, const char* key) noexcept
+{
+    const auto it = obj.find(key);
+    return it != obj.end() && !it->is_string();
+}
+
 // Load JSON from file. Returns nullopt on parse error, missing file, or
 // oversized file (>4 MB sanity cap).
 [[nodiscard]]

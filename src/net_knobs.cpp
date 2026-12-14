@@ -165,7 +165,7 @@ void KnobStore::load()
         return;
     }
     const auto j = load_json(snapshot_path_);
-    if (!j || !j->is_object() || j->value("boot_id", std::string{}) != boot_id_) {
+    if (!j || !j->is_object() || json_str(*j, "boot_id") != boot_id_) {
         return; // new boot (or unreadable): the kernel already reset everything
     }
     if (!j->contains("orig") || !(*j)["orig"].is_object()) {
@@ -173,7 +173,7 @@ void KnobStore::load()
     }
     for (const auto& [path, o] : (*j)["orig"].items()) {
         if (o.is_object() && o.contains("v") && o["v"].is_string()) {
-            orig_[path] = Orig{o["v"].get<std::string>(), o.value("o", std::string{})};
+            orig_[path] = Orig{o["v"].get<std::string>(), json_str(o, "o")};
         }
     }
 }

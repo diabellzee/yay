@@ -1,7 +1,7 @@
 // Host-side tests for rules_engine: the pure planner, and a full apply/revert
 // cycle against a fake `cmd` on PATH (no Android needed).
 //
-//   g++ -std=c++20 -I src -I <nlohmann> tests/rules_test.cpp src/rules_engine.cpp \
+//   g++ -std=c++20 -I src -I <nlohmann> tests/rules_test.cpp src/rules_engine.cpp
 //       src/exec_util.cpp src/hash_util.cpp src/json_config.cpp src/logger.cpp -o /tmp/rules_test
 
 #include "rules_engine.h"

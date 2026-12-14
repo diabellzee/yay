@@ -93,6 +93,7 @@
 
 <script setup>
 import { ref, computed, onMounted } from 'vue'
+import { useToast } from '@/helpers/useToast'
 import { describeApply } from '@/helpers/bridge'
 import { useIoStore } from '@/stores/io'
 import LoadingSpinner from '@/components/ui/LoadingSpinner.vue'
@@ -104,16 +105,12 @@ import ArrowDownIcon from '@/components/icons/ArrowDown.vue'
 import TrashIcon from '@/components/icons/Trash.vue'
 
 const store = useIoStore()
-const toast = ref('')
+const { toast, showToast } = useToast(2500)
 
 const availableSchedulers = computed(() =>
   store.KNOWN_SCHEDULERS.filter((s) => !store.schedulerPreference.includes(s)),
 )
 
-function showToast(msg) {
-  toast.value = msg
-  setTimeout(() => (toast.value = ''), 2500)
-}
 
 onMounted(() => store.load())
 

@@ -138,6 +138,7 @@
 
 <script setup>
 import { ref, watch, onActivated } from 'vue'
+import { useToast } from '@/helpers/useToast'
 import { useNetStore, PROFILES, TOGGLES } from '@/stores/net'
 import Skeleton from '@/components/ui/Skeleton.vue'
 import LoadingSpinner from '@/components/ui/LoadingSpinner.vue'
@@ -151,14 +152,10 @@ import ChevronRight from '@/components/icons/ChevronRight.vue'
 
 const store = useNetStore()
 const picker = ref('')
-const toast = ref('')
+const { toast, showToast } = useToast(2800)
 const selftesting = ref(false)
 const selftestText = ref('')
 
-function showToast(msg) {
-  toast.value = msg
-  setTimeout(() => (toast.value = ''), 2800)
-}
 
 // Config loads once (re-reading would clobber an in-flight edit); the
 // read-only status line refreshes whenever the tab is shown again.

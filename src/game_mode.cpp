@@ -115,9 +115,9 @@ GameResult apply_game_mode(const Json& cfg, bool do_downscale, bool do_cleanup) 
     // Android-side across reboots and re-applying them when nothing changed
     // would just be redundant binder calls.
     for (auto& game : cfg["games"]) {
-        if (!game.value("enabled", true)) continue;
+        if (!json_bool(game, "enabled", true)) continue;
 
-        std::string pkg = game.value("package", "");
+        std::string pkg = json_str(game, "package");
         if (pkg.empty()) continue;
         if (!valid_package_name(pkg)) {
             Logger::warn("game_mode: skipping malformed package name: " + pkg);
@@ -220,7 +220,7 @@ GameResult apply_game_mode(const Json& cfg, bool do_downscale, bool do_cleanup) 
         // Android/data|obb tree, a path not scoped to this package, a path
         // containing "..", or a path that's just the app root itself with
         // nothing under it, is rejected and logged instead of acted on.
-        if (do_cleanup && game.value("cleanup_logs", false)) {
+        if (do_cleanup && json_bool(game, "cleanup_logs", false)) {
             if (!game.contains("log_dirs") || !game["log_dirs"].is_array()) continue;
             for (auto& dir_j : game["log_dirs"]) {
                 if (!dir_j.is_string()) continue;

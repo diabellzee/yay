@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <ctime>
 #include <fcntl.h>
 #include <poll.h>
@@ -128,7 +129,24 @@ std::optional<Json> load_and_validate(const char* path, ConfigKind kind)
 bool net_engine_enabled()
 {
     const auto cfg = load_json(NET_JSON);
-    return cfg && cfg->is_object() && cfg->value("enabled", false);
+    return cfg && cfg->is_object() && json_bool(*cfg, "enabled", false);
+}
+
+// Last line of defence: one stage failing (an unexpected exception from any
+// config shape we did not anticipate) must not take the other stages — or the
+// whole boot pass — down with it via std::terminate.
+template <typename Fn>
+int guarded(const char* stage, Fn&& fn)
+{
+    try {
+        return fn();
+    } catch (const std::exception& e) {
+        Logger::err(std::string("yay: ") + stage + " aborted by exception: " + e.what());
+    } catch (...) {
+        Logger::err(std::string("yay: ") + stage + " aborted by unknown exception");
+    }
+    std::fprintf(stderr, "yay_apply: %s failed unexpectedly (see run.log)\n", stage);
+    return kExitPartial;
 }
 
 // ─── io ──────────────────────────────────────────────────────────────────────
@@ -320,19 +338,23 @@ int main(int argc, char* argv[])
     switch (mode) {
         case Mode::Boot:
             Logger::info("yay: --boot");
-            rc = std::max({run_io(true), run_rules(false, false, nullptr), run_game(true, false)});
+            rc = std::max({guarded("io", [] { return run_io(true); }),
+                           guarded("rules", [] { return run_rules(false, false, nullptr); }),
+                           guarded("game", [] { return run_game(true, false); })});
             Logger::info("yay: --boot done");
             break;
         case Mode::Full:
             Logger::info("yay: --full");
-            rc = std::max({run_io(true), run_rules(true, false, nullptr), run_game(true, true)});
+            rc = std::max({guarded("io", [] { return run_io(true); }),
+                           guarded("rules", [] { return run_rules(true, false, nullptr); }),
+                           guarded("game", [] { return run_game(true, true); })});
             Logger::info("yay: --full done");
             break;
-        case Mode::Rules:   rc = run_rules(force, dry_run, config_path); break;
-        case Mode::Game:    rc = run_game(true, true);                   break;
-        case Mode::Cleanup: rc = run_game(false, true);                  break;
-        case Mode::Io:      rc = run_io(false);                          break;
-        case Mode::Revert:  rc = run_revert(dry_run);                    break;
+        case Mode::Rules:   rc = guarded("rules",   [&] { return run_rules(force, dry_run, config_path); }); break;
+        case Mode::Game:    rc = guarded("game",    [] { return run_game(true, true); });                    break;
+        case Mode::Cleanup: rc = guarded("cleanup", [] { return run_game(false, true); });                   break;
+        case Mode::Io:      rc = guarded("io",      [] { return run_io(false); });                           break;
+        case Mode::Revert:  rc = guarded("revert",  [&] { return run_revert(dry_run); });                    break;
         default: break;
     }
 

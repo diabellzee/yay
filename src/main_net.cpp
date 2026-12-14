@@ -104,8 +104,8 @@ std::set<std::string> user_games()
         return out;
     }
     for (const auto& g : (*j)["games"]) {
-        if (!g.is_object() || g.value("enabled", true) == false) continue;
-        const std::string pkg = g.value("package", std::string{});
+        if (!g.is_object() || !json_bool(g, "enabled", true)) continue;
+        const std::string pkg = json_str(g, "package");
         if (valid_package(pkg)) out.insert(pkg);
     }
     return out;

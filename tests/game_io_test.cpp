@@ -1,6 +1,6 @@
 // Host-side tests for the pure helpers of game_mode / io_scheduler.
 //
-//   g++ -std=c++20 -I src -I <nlohmann> tests/game_io_test.cpp src/game_mode.cpp \
+//   g++ -std=c++20 -I src -I <nlohmann> tests/game_io_test.cpp src/game_mode.cpp
 //       src/io_scheduler.cpp src/exec_util.cpp src/json_config.cpp src/logger.cpp -o /tmp/game_io_test
 
 #include "game_mode.h"

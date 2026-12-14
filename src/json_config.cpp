@@ -46,8 +46,16 @@ bool validate_components_array(const Json& arr, std::string* error_out) noexcept
                 "components[" + std::to_string(index) + "] is not an object");
         }
 
-        const bool enabled = entry.value("enabled", true);
+        if (json_wrong_bool(entry, "enabled")) {
+            return set_error(error_out,
+                "components[" + std::to_string(index) + "].enabled is not a boolean");
+        }
+        const bool enabled = json_bool(entry, "enabled", true);
         if (enabled) {
+            if (json_wrong_string(entry, "action")) {
+                return set_error(error_out,
+                    "components[" + std::to_string(index) + "].action is not a string");
+            }
             if (!entry.contains("package") || !entry["package"].is_string()) {
                 return set_error(error_out,
                     "components[" + std::to_string(index) +
@@ -74,8 +82,16 @@ bool validate_appops_array(const Json& arr, std::string* error_out) noexcept
                 "appops[" + std::to_string(index) + "] is not an object");
         }
 
-        const bool enabled = entry.value("enabled", true);
+        if (json_wrong_bool(entry, "enabled")) {
+            return set_error(error_out,
+                "appops[" + std::to_string(index) + "].enabled is not a boolean");
+        }
+        const bool enabled = json_bool(entry, "enabled", true);
         if (enabled) {
+            if (json_wrong_string(entry, "mode")) {
+                return set_error(error_out,
+                    "appops[" + std::to_string(index) + "].mode is not a string");
+            }
             if (!entry.contains("package") || !entry["package"].is_string()) {
                 return set_error(error_out,
                     "appops[" + std::to_string(index) +
@@ -103,12 +119,20 @@ bool validate_games_array(const Json& arr, std::string* error_out) noexcept
                 "games[" + std::to_string(index) + "] is not an object");
         }
 
-        const bool enabled = entry.value("enabled", true);
+        if (json_wrong_bool(entry, "enabled")) {
+            return set_error(error_out,
+                "games[" + std::to_string(index) + "].enabled is not a boolean");
+        }
+        const bool enabled = json_bool(entry, "enabled", true);
         if (enabled) {
             if (!entry.contains("package") || !entry["package"].is_string()) {
                 return set_error(error_out,
                     "games[" + std::to_string(index) +
                     "].package missing or not a string");
+            }
+            if (json_wrong_bool(entry, "cleanup_logs")) {
+                return set_error(error_out,
+                    "games[" + std::to_string(index) + "].cleanup_logs is not a boolean");
             }
         }
 

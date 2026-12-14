@@ -151,6 +151,7 @@
 
 <script setup>
 import { ref, computed, onMounted } from 'vue'
+import { useToast } from '@/helpers/useToast'
 import { stableKey } from '@/helpers/stableKey'
 import { isValidPackageName, describeApply } from '@/helpers/bridge'
 import { useRulesStore } from '@/stores/rules'
@@ -171,7 +172,7 @@ import AppInspectSheet from '@/components/ui/AppInspectSheet.vue'
 
 const store        = useRulesStore()
 const tab          = ref('components')
-const toast        = ref('')
+const { toast, showToast } = useToast(2500)
 const dryRunModal    = ref(false)
 const dryRunLoading  = ref(false)
 const dryRunOutput   = ref('')
@@ -201,10 +202,6 @@ function isValidIdentifier(s) {
   return true
 }
 
-function showToast(msg, ms = 2500) {
-  toast.value = msg
-  setTimeout(() => (toast.value = ''), ms)
-}
 
 onMounted(() => store.load())
 

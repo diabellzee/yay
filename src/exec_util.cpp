@@ -279,7 +279,7 @@ ExecResult exec_impl(std::span<const std::string_view> argv,
                 // Idle. The child may already be gone while a grandchild
                 // keeps the pipe open — don't wait for an EOF that never comes.
                 if (try_reap(pid, exit_code)) {
-                    reaped = true;
+                    reaped = true;   // read below: skips the post-EOF wait
                     static_cast<void>(drain_fd(out_rd.get(), result.stdout_str, kDefaultMaxOutputBytes));
                     break;
                 }
@@ -313,7 +313,6 @@ ExecResult exec_impl(std::span<const std::string_view> argv,
             int backoff_ms = 1;
             for (;;) {
                 if (try_reap(pid, exit_code)) {
-                    reaped = true;
                     break;
                 }
                 if (bounded && Clock::now() >= deadline) {

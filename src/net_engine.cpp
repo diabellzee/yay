@@ -9,6 +9,7 @@
 #include <cctype>
 #include <cerrno>
 #include <cstdlib>
+#include <charconv>
 #include <set>
 #include <vector>
 
@@ -276,7 +277,12 @@ std::size_t NetEngine::ksoft_walk(bool raise)
     std::size_t n = 0;
     while (const dirent* e = ::readdir(d)) {
         if (!std::isdigit(static_cast<unsigned char>(e->d_name[0]))) continue;
-        const int pid = std::atoi(e->d_name);
+        int pid = 0;
+        {
+            const std::string_view name(e->d_name);
+            const auto [ptr, ec] = std::from_chars(name.data(), name.data() + name.size(), pid);
+            if (ec != std::errc{} || ptr != name.data() + name.size()) continue;   // not a plain pid
+        }
         const std::string comm = trim_ws(slurp(root_ + "/proc/" + e->d_name + "/comm"));
         if (comm.rfind("ksoftirqd", 0) != 0) continue;
 

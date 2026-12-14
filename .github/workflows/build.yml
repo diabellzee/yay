@@ -79,6 +79,19 @@ jobs:
               tests/maps_parse_test.cpp src/media_fix/binder.cpp -o /tmp/maps_parse_test
           /tmp/maps_parse_test
           g++ -std=c++20 -Isrc -I"$JSON_INC" -Wno-unused-result \
+              tests/config_robust_test.cpp src/json_config.cpp src/rules_engine.cpp src/hash_util.cpp \
+              src/exec_util.cpp src/logger.cpp -o /tmp/config_robust_test
+          /tmp/config_robust_test
+          # Mutation fuzz of every parser that reads data we do not control
+          # (APK/zip/manifest, dumpsys/appops/logcat text, JSON configs) under
+          # ASan+UBSan. Small here; run FUZZ_ITERS=300000 locally for depth.
+          g++ -std=c++20 -g -O1 -fsanitize=address,undefined -fno-sanitize-recover=all \
+              -Isrc -I"$JSON_INC" -Wno-unused-result tests/fuzz_parsers.cpp src/axml_parser.cpp \
+              src/zip_reader.cpp src/package_state.cpp src/appops_state.cpp src/net_policy.cpp \
+              src/net_presets.cpp src/dns_policy.cpp src/rules_engine.cpp src/json_config.cpp \
+              src/hash_util.cpp src/exec_util.cpp src/logger.cpp -lz -o /tmp/fuzz_parsers
+          FUZZ_ITERS=4000 /tmp/fuzz_parsers
+          g++ -std=c++20 -Isrc -I"$JSON_INC" -Wno-unused-result \
               tests/rules_test.cpp src/rules_engine.cpp src/exec_util.cpp src/hash_util.cpp \
               src/json_config.cpp src/logger.cpp -o /tmp/rules_test
           /tmp/rules_test

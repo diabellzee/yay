@@ -1,4 +1,4 @@
-# yay v1.6
+# yay
 
 Personal Android system tweaks as a Magisk module.  
 **ARM64 only. Android 11 (API 30) minimum, optimized for Android 12+ (API 31).**
@@ -672,6 +672,29 @@ yay/
 ---
 
 ## Changelog
+
+**v1.7.3** — full audit: static analysis + parser fuzzing
+- **Fixed: wrong-typed config fields could abort `yay_apply` / crash `yay_net`.**
+  Found by the new mutation fuzzer: `"enabled": 1` (or `"yes"`, `null`, …) in
+  `rules.json` / `game_config.json` made nlohmann's `value()` throw inside a
+  `noexcept` validator → `std::terminate` → the whole boot pass (I/O, rules, game)
+  died. The same pattern lurked in `yay_net` (`game_config.json`), the knob
+  snapshot loader and the rules journal (a corrupt journal made *every* run fail).
+  Now: validators reject wrong types with a clear message, every consumer reads
+  fields through non-throwing accessors, a corrupt journal/snapshot degrades to
+  "none", and each `yay_apply` stage is isolated so one failing stage cannot take
+  the others down.
+- `read_ahead_kb` out-of-`int`-range values are clamped instead of narrowed.
+- WebUI: toast timers no longer dismiss a newer toast early (one shared
+  `useToast` instead of seven copies).
+- Tooling added: `tests/fuzz_parsers.cpp` (APK/zip/AXML, dumpsys, appops, logcat
+  lines, packages.list, all JSON configs; ~1.8 M mutated inputs clean under
+  ASan+UBSan before release), `tests/config_robust_test.cpp`; clang-tidy
+  (bugprone/cert/analyzer/performance), cppcheck and shellcheck reviewed — no
+  further defects. `customize.sh`, `service.sh` and `uninstall.sh` were exercised
+  end-to-end against stubbed Magisk (fresh install, update keeping edited
+  configs, SDK/ABI aborts, firmware match/mismatch, boot ordering, deferred
+  revert).
 
 **v1.7.2** — WebUI (no engine changes)
 - **13% smaller bundle** (216 → 187 KB; gzip 74 → 63 KB): `vue-router` replaced by a

@@ -97,6 +97,7 @@
 
 <script setup>
 import { ref, onMounted } from 'vue'
+import { useToast } from '@/helpers/useToast'
 import {
   isWatcherEnabled,
   setWatcherEnabled,
@@ -121,17 +122,13 @@ import ErrorIcon from '@/components/icons/Error.vue'
 const watcherEnabled = ref(false)
 const watcherLoading = ref(true)
 const bridge = ref(bridgeName())
-const toast = ref('')
+const { toast, showToast } = useToast(2500)
 
 const showExportModal = ref(false)
 const exportStatus = ref('idle') // idle | loading | success | error
 const exportPath = ref('')
 const exportErrorMsg = ref('')
 
-function showToast(msg) {
-  toast.value = msg
-  setTimeout(() => (toast.value = ''), 2500)
-}
 
 onMounted(async () => {
   watcherLoading.value = true
